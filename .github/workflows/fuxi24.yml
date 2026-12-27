@@ -421,6 +421,9 @@ jobs:
           LLD_PREFIX="$RUNNER_TEMP/lld"
           mkdir -p "$LLD_PREFIX/bin"
           ln -s "$LINKER" "$LLD_PREFIX/bin/lld-link"
+          ln -s "$LINKER" "$LLD_PREFIX/bin/ld.lld"
+          "$LLD_PREFIX/bin/ld.lld" --version
+          echo "$LLD_PREFIX/bin" >> "$GITHUB_PATH"
           "$LLVM_PREFIX/bin/clang" --version
           "$LLD_PREFIX/bin/lld-link" --version
           BISON_PREFIX=$(brew --prefix bison)
@@ -493,6 +496,9 @@ jobs:
           out=Path(sys.argv[1])
           seed=out/'runtime/data.dbr'
           inputs=json.loads((out/'runtime/inputs.json').read_text())
+          payload=json.loads((out/'payload/payload.json').read_text())
+          assert payload['kernel_sha256']==hashlib.sha256((out/'kernel/kernel.macho').read_bytes()).hexdigest()
+          assert payload['data_ramdisk_sha256']==inputs['inputs']['data_ramdisk']['sha256']
           assert inputs['inputs']['data_ramdisk']['sha256']==hashlib.sha256(seed.read_bytes()).hexdigest()
           assert seed_uuid(out/'tree',seed)==inputs['data_volume_uuid']
           assert ('CONFIG_XNU_OWNER_DATA_VOLUME_UUID="'+inputs['data_volume_uuid']+'"') in (out/'.config').read_text().splitlines()
@@ -511,7 +517,7 @@ jobs:
           cp "$out/boot/boot-24gb.img" "$pack/boot-24gb.img"
           cp "$out/runtime/data.dbr" "$out/userdata/userdata-root.json" "$pack/"
           python3 scripts/make-sparse-root-image.py "$raw" "$pack/unixnu-root-sparse.img"
-          cp "$out/runtime/inputs.json" "$pack/"
+          cp "$out/runtime/inputs.json" "$out/payload/payload.json" "$pack/"
           cp "$out/kernel/kernel.macho" "$pack/"
           cd "$pack"
           test "$(head -c 8 boot-24gb.img)" = 'ANDROID!'
