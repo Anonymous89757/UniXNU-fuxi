@@ -265,10 +265,19 @@ jobs:
           bridge="$RUNNER_TEMP/llvm-tools"
           mkdir -p "$bridge"
           export REAL_BREW="$(command -v brew)"
-          for t in unifdef bison dtc erofs-utils; do
+          for t in unifdef bison dtc mtools; do
             if [ "$t" = unifdef ] && command -v unifdef; then continue; fi
             brew list --versions "$t" >/dev/null || brew install "$t"
           done
+          # Intel hosts already have lz4 and xz. Test the bottled utility
+          # before fetching firmware, without rebuilding CMake just for lz4.
+          if ! brew list --versions erofs-utils >/dev/null; then
+            brew list --versions lz4 xz
+            brew install --force-bottle --ignore-dependencies erofs-utils
+          fi
+          export PATH="$(brew --prefix erofs-utils)/bin:$(brew --prefix erofs-utils)/sbin:$PATH"
+          command -v mcopy
+          fsck.erofs -V
           cat > "$bridge/brew" <<'SCRIPT'
           #!/bin/bash
           if [[ "$*" == "--prefix llvm" ]]; then echo "$LLVM_PREFIX"; exit 0; fi
