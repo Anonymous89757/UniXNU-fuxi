@@ -1,0 +1,333 @@
+name: fuxi dual224 Xcode kernel comparison
+on:
+  push:
+    branches: [fuxi-24gb-512gb]
+    paths: [.github/workflows/fuxi-xcode.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+      WORK_DIR: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/UniXNU
+          ref: 1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Apply experimental 24 GiB and 512 GB configuration to build directories
+        shell: python3 {0}
+        run: |
+          """Apply only to clean checkouts at the pinned revisions. No device access."""
+          from pathlib import Path
+          import re, tomllib
+
+          def edit(path, *changes):
+              p=Path(path)
+              s=p.read_text(encoding='utf-8')
+              for old,new in changes:
+                  if s.count(old)!=1:
+                      raise ValueError((p,old))
+                  s=s.replace(old,new)
+              p.write_text(s,encoding='utf-8',newline='\n')
+
+          edit('device/board.toml',('12+256GB','24+512GB experimental'),
+               ('first_lba = 3110976','first_lba = 65610496'),
+               ('last_lba = 62165000','last_lba = 124330751'),
+               ('LUN 0 userdata partition','LUN 0 unixnu partition'),
+               ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','65610496, 124330751, 4096'),
+               ('Unexpected 12+256GB','Unexpected 24+512GB'))
+          sh=Path('device/scripts/package.sh')
+          s=sh.read_text()
+          s=s[:s.index('case "$RAM_RAW" in')] + '''case "$RAM_RAW" in
+            24|24gb|24GB) RAM_LABEL="24gb"; RAM_TARGETS=(24) ;;
+            *) echo "This experimental checkout requires --ram 24gb" >&2; exit 2 ;;
+          esac
+          ''' + s[s.index('PRIMARY_RAM_GB='):]
+          s=s.replace('12gb|8gb|all','24gb').replace('12gb','24gb').replace('24gb, 8gb, or all','24gb')
+          sh.write_text(s,newline='\n')
+          dts=Path('device/dts/fuxi.dts')
+          s=dts.read_text()
+          s=s[:s.index('// Xiaomi 13,')] + '''// Xiaomi 13, 24 GiB modification. Keep the original XNU window.
+          ''' + s[s.index('/ {'):]
+          s=s[:s.index('    // Single contiguous')] + '''    // Android System RAM 0x8c0000000..0xdffffefff includes this 8 GiB window.
+                  ''' + s[s.index('reg = <0x8 0xc0004000'):]
+          dts.write_text(s,newline='\n')
+          port=Path('device/porting.toml')
+          areas=port.read_text().split('[[area]]')
+          for i,section in enumerate(areas):
+              if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
+                  section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
+                  areas[i]=section.replace('limits = [','limits = ["Experimental 8 GiB XNU window. Requires separate unixnu 65610496..124330751. Stock 32-entry GPT is full. No device boot verified.", ')
+          port.write_text('[[area]]'.join(areas),newline='\n')
+          for p in ('device/porting.toml','device/board.toml'):
+              tomllib.loads(Path(p).read_text())
+
+          base=Path('uefi-fuxi/Platforms/Xiaomi/fuxiPkg')
+          mm=base/'Library/MemoryMapLib'
+          edit(base/'fuxi.dsc',('!if $(FUXI_RAM_GB) == 16','''!if $(FUXI_RAM_GB) == 24
+            *_*_AARCH64_CC_FLAGS = -DFUXI_24GB_MEMORY_MAP=1
+          !elseif $(FUXI_RAM_GB) == 16'''),('8, 12, or 16','8, 12, 16, or 24'))
+          edit(mm/'MemoryMapLib.c',
+               ('defined(FUXI_16GB_MEMORY_MAP)) > 1','defined(FUXI_16GB_MEMORY_MAP) + defined(FUXI_24GB_MEMORY_MAP)) > 1'),
+               ('#error "Select at most one of FUXI_8GB_MEMORY_MAP, FUXI_12GB_MEMORY_MAP, or FUXI_16GB_MEMORY_MAP"','#error "Select at most one FUXI memory map"'),
+               ('#if defined(FUXI_16GB_MEMORY_MAP)','''#if defined(FUXI_24GB_MEMORY_MAP)
+          // Conservative fallback: omit the small disjoint low segment. Keep only
+          // the original XNU handoff capacity in the measured 21 GiB upper bank.
+          #define FUXI_BANK1_LOW_SIZE   0x35B00000ULL
+          #define FUXI_BANK1_HIGH_SIZE  0x200200000ULL
+          #elif defined(FUXI_16GB_MEMORY_MAP)'''),
+               ('if (HighMaxEnd > 0xB00000000ULL) {','''if (HighMaxEnd == 0xE00000000ULL) {
+              Bank1LowEnd = 0x8B5B00000ULL; // 24 GiB, exclude gap and second low segment
+            } else if (HighMaxEnd > 0xB00000000ULL) {'''))
+          edit(mm/'Test/test_memory_map.py',
+               ("    skus = [","""    skus = [
+                  (24, '-DFUXI_24GB_MEMORY_MAP=1', 0x35B00000, 0x8B5B00000, 0x540000000, 0xE00000000, 0xDFA000000),"""),
+               ('            res_nodes = [','''            if ram_gb == 24:
+                          mem_ranges[-1:] = [(0x8C0000000,0x140000000), (0xA00000000,0x400000000), (0x8B5D00000,0x1E00000)]
+                          assert any(d.Address == 0x880000000 and d.Length == low_sz for d in static_descs)
+                          assert any(d.Address == 0x8C0000000 and d.Length == 0x200200000 for d in static_descs)
+                      res_nodes = ['''),
+               ('            validate_no_overlaps(dyn_descs)','''            validate_no_overlaps(dyn_descs)
+                      if ram_gb == 24:
+                          assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address+d.Length > low_end for d in dyn_descs)'''),
+               ("'-fsanitize=undefined', '-fno-sanitize-recover=all'", "'-fsanitize=undefined', '-fsanitize-trap=undefined'"))
+
+      - name: Require the separate 224 GiB unixnu partition, with no Android fallback
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          import subprocess, tomllib
+          ufs=Path("device/drivers/ShengUfs")
+          assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=ufs,text=True).strip()=="d9cdb02ce0f9a601224612cbbc791dc71c101801"
+          geometry=tomllib.loads(Path("device/board.toml").read_text())["userdata"]
+          assert geometry == dict(first_lba=65610496,last_lba=124330751,lba_bytes=4096)
+          src=ufs/"RootLayout.h"
+          s=src.read_text()
+          old='static const char wanted[] = "userdata";'
+          marker='  gRootDiagnostic.first = layout->userdataFirst;'
+          assert s.count(old)==s.count(marker)==1
+          s=s.replace(old,'static const char wanted[] = "unixnu";')
+          s=s.replace(marker,'''  if (layout->userdataFirst != 65610496ULL || layout->userdataLast != 124330751ULL) {
+              *why = "unexpected unixnu bounds";
+              return false;
+            }
+          '''+marker)
+          src.write_text(s.replace("userdata partition","unixnu partition"))
+          gen=Path("UniXNU/scripts/unixnu/userdata.py")
+          s=gen.read_text()
+          assert s.count("fastboot flash userdata ")==1
+          gen.write_text(s.replace("fastboot flash userdata ","DO NOT FLASH: offline unixnu candidate "))
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Align board with pinned component interfaces
+        run: |
+          set -euo pipefail
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/patches/xnu/series b/patches/xnu/series
+          --- a/patches/xnu/series
+          +++ b/patches/xnu/series
+          @@ -21,8 +21,7 @@
+           fuxi-appsync-runtime.patch
+           fuxi-apple-auth-store-mount.patch
+           fuxi-apple-auth-store-inject.patch
+          -fuxi-csops-entitlements-teamid.patch
+          -fuxi-vm-apple-protect-decrypt-err.patch
+          +# Already listed byte-for-byte in the arm64e profile at UniXNU 1fdfbc5.
+           fuxi-vmm-present-proc-filter.patch
+           fuxi-virtual-timebase-24m.patch
+           fuxi-window-memory-excluded-ranges.patch
+          FUXIPATCH
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/package/HidInputProbe.cpp b/package/HidInputProbe.cpp
+          --- a/package/HidInputProbe.cpp
+          +++ b/package/HidInputProbe.cpp
+          @@ -32,4 +32,3 @@
+           extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind);
+           extern "C" IOService *qcom_qsh_als_hid_allocate(void);
+          -extern "C" IOService *qcom_qsh_compass_hid_allocate(uint32_t usage);
+           extern "C" void qcom_qsh_stamp_proximity_driver(IOService *proxDevice);
+          @@ -354,3 +353,4 @@
+                                   unsigned sensorIndex = 0;
+          -                        static const int kSensorKinds[] = {0, 1, 2, 4, 6};
+          +                        // QcomQshSensors 6fd6328 exposes compass as the kind 7 IOHIDDevice.
+          +                        static const int kSensorKinds[] = {0, 1, 2, 4, 6, 7};
+                                   unsigned sensorsUp = 0;
+          @@ -378,17 +378,3 @@
+                                   }
+          -                        unsigned compassUp = 0;
+          -                        static const uint32_t kCompassUsages[] = {8u, 4u};
+          -                        for (uint32_t cu : kCompassUsages) {
+          -                            IOService *cmp = qcom_qsh_compass_hid_allocate(cu);
+          -                            bool cmpOk = cmp && cmp->metaCast("IOHIDEventService") && cmp->init() &&
+          -                                         platform && cmp->attach(platform) && cmp->start(platform);
+          -                            if (cmpOk) {
+          -                                compassUp++;
+          -                                sensorsUp |= 1u << 7;
+          -                            } else if (cmp) {
+          -                                if (platform) cmp->detach(platform);
+          -                                OSSafeReleaseNULL(cmp);
+          -                            }
+          -                        }
+          -                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u compass=%u)\n", sensorsUp, alsOk ? 1u : 0u, compassUp);
+          +                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u)\n", sensorsUp, alsOk ? 1u : 0u);
+                                   IOSleep(1000);
+          FUXIPATCH
+          git -C device/drivers/FuxiFtsTouch apply - <<'FUXIPATCH'
+          diff --git a/FuxiTouchProbe.cpp b/FuxiTouchProbe.cpp
+          --- a/FuxiTouchProbe.cpp
+          +++ b/FuxiTouchProbe.cpp
+          @@ -28,3 +28,4 @@
+           extern "C" void fuxi_hid_send_wake_pulse(void);
+          +extern "C" { volatile uint32_t fuxi_ttw_enabled = 1u; }
+           extern "C" void fuxi_cpufreq_wake(void);
+           extern "C" void fuxi_gpu_dcvs_wake(void);
+          @@ -524,3 +525,4 @@
+                           publish(s, n, pts, false);
+          -            } else if (ttwAct == FUXI_TTW_WAKE) {
+          +            } else if (ttwAct == FUXI_TTW_WAKE &&
+          +                       __atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[fuxi-touch] tap-to-wake #%u at raw=(%d,%d)\n",
+          FUXIPATCH
+          git -C device/drivers/QcomQshSensors apply - <<'FUXIPATCH'
+          diff --git a/fuxi_sensors.c b/fuxi_sensors.c
+          --- a/fuxi_sensors.c
+          +++ b/fuxi_sensors.c
+          @@ -93,4 +93,6 @@
+           static const char kMagBiasDir[] = "/private/var/db";
+           static const char kMagBiasPath[] = "/private/var/db/fuxi-mag-bias.bin";
+          +
+          +volatile uint32_t fuxi_rtw_enabled = 1u;
+ 
+           static uint64_t
+          @@ -267,3 +269,4 @@
+                   } else if (s->kind == PaganiSensorAccel) {
+          -            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL))) {
+          +            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL)) &&
+          +                __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
+          FUXIPATCH
+      - name: Use the runner LLVM utilities and Xcode SDK
+        run: |
+          set -euo pipefail
+          df -h .
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          prefix="$(brew --prefix llvm@20)"
+          test -x "$prefix/bin/llvm-objcopy"
+          bridge="$RUNNER_TEMP/llvm-tools"
+          mkdir -p "$bridge"
+          export REAL_BREW="$(command -v brew)"
+          for t in unifdef bison dtc erofs-utils; do
+            if [ "$t" = unifdef ] && command -v unifdef; then continue; fi
+            brew list --versions "$t" >/dev/null || brew install "$t"
+          done
+          cat > "$bridge/brew" <<'SCRIPT'
+          #!/bin/bash
+          if [[ "$*" == "--prefix llvm" ]]; then echo "$LLVM_PREFIX"; exit 0; fi
+          exec "$REAL_BREW" "$@"
+          SCRIPT
+          chmod +x "$bridge/brew"
+          for t in llvm-objcopy llvm-ar llvm-nm llvm-ranlib; do ln -s "$prefix/bin/$t" "$bridge/$t"; done
+          echo "REAL_BREW=$REAL_BREW" >> "$GITHUB_ENV"
+          echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$bridge" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/sbin" >> "$GITHUB_PATH"
+          for t in ninja cmake clang dtc unifdef; do command -v "$t"; done
+          xcrun clang --version
+      - name: Prepare pinned public dependencies for the kernel only
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 scripts/download-fuxi-firmware.py --device "$PWD"
+          python3 scripts/extract-fuxi-firmware.py --device "$PWD" --delete-archive
+          echo 'c6e6297e05dd3e97d65fa230d9a19064a6a387fec9628246ef819ff480efa282  .cache/firmware/fuxi/a740_zap.mbn' | shasum -a 256 -c -
+          df -h .
+      - name: Xcode kernel and stock regression policy
+        working-directory: UniXNU
+        env:
+          FUXI_RAM_GB: "24"
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: native
+        run: |
+          set -euo pipefail
+          python3 unixnu defconfig fuxi_defconfig -D ../device --os "$OS_PROFILE"
+          python3 -u unixnu build kernel -D ../device --os "$OS_PROFILE" -j 3
+          out="$GITHUB_WORKSPACE/$WORK_DIR"
+          cmp ../device/drivers/ShengUfs/RootLayout.h "$out/tree/drivers/ShengUfs/RootLayout.h"
+          test -s "$out/kernel/kernel.macho"
+      - name: Summarize diagnostics without publishing binaries
+        if: always()
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os,json,pathlib
+          root=pathlib.Path(os.environ['WORK_DIR'])
+          for f in ['kernel.map','kernel.failed','kernel']:
+              path=root/'kernel'/(f+'.json')
+              if not path.is_file(): continue
+              x=json.loads(path.read_text())
+              for k in ['matcher_version','inputs','reference_sha256','mapping_complete','runtime_qualified','loadable']:
+                  if k in x: print(k,x[k])
+              if 'stats' in x: print(x['stats'])
+              for kind in ['missing','stubbed']:
+                  if kind in x:
+                      pairs=[(t,n) for group in x[kind].values() for t,n in group.items()]
+                      print(kind,len(set(t for t,n in pairs)),sum(n for t,n in pairs))
+          PY
+          if [ -d "$WORK_DIR/logs" ]; then
+            ls -lt "$WORK_DIR/logs" | head -8
+            for log in "$WORK_DIR/logs"/*.log; do
+              grep -Ei 'fatal error:|: error:|^error:|^undefined symbols|^ld: |^Traceback|^FileNotFoundError' "$log" | cut -c1-220 | tail -6 || true
+            done
+          fi
