@@ -113,7 +113,7 @@ jobs:
           python3 uefi-fuxi/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/Test/test_memory_map.py
   package:
     needs: memory-test
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -273,25 +273,155 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: tools
+      - name: Align board with pinned component interfaces
+        run: |
+          set -euo pipefail
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/patches/xnu/series b/patches/xnu/series
+          --- a/patches/xnu/series
+          +++ b/patches/xnu/series
+          @@ -21,8 +21,7 @@
+           fuxi-appsync-runtime.patch
+           fuxi-apple-auth-store-mount.patch
+           fuxi-apple-auth-store-inject.patch
+          -fuxi-csops-entitlements-teamid.patch
+          -fuxi-vm-apple-protect-decrypt-err.patch
+          +# Already listed byte-for-byte in the arm64e profile at UniXNU 1fdfbc5.
+           fuxi-vmm-present-proc-filter.patch
+           fuxi-virtual-timebase-24m.patch
+           fuxi-window-memory-excluded-ranges.patch
+          FUXIPATCH
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/package/HidInputProbe.cpp b/package/HidInputProbe.cpp
+          --- a/package/HidInputProbe.cpp
+          +++ b/package/HidInputProbe.cpp
+          @@ -32,4 +32,3 @@
+           extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind);
+           extern "C" IOService *qcom_qsh_als_hid_allocate(void);
+          -extern "C" IOService *qcom_qsh_compass_hid_allocate(uint32_t usage);
+           extern "C" void qcom_qsh_stamp_proximity_driver(IOService *proxDevice);
+          @@ -354,3 +353,4 @@
+                                   unsigned sensorIndex = 0;
+          -                        static const int kSensorKinds[] = {0, 1, 2, 4, 6};
+          +                        // QcomQshSensors 6fd6328 exposes compass as the kind 7 IOHIDDevice.
+          +                        static const int kSensorKinds[] = {0, 1, 2, 4, 6, 7};
+                                   unsigned sensorsUp = 0;
+          @@ -378,17 +378,3 @@
+                                   }
+          -                        unsigned compassUp = 0;
+          -                        static const uint32_t kCompassUsages[] = {8u, 4u};
+          -                        for (uint32_t cu : kCompassUsages) {
+          -                            IOService *cmp = qcom_qsh_compass_hid_allocate(cu);
+          -                            bool cmpOk = cmp && cmp->metaCast("IOHIDEventService") && cmp->init() &&
+          -                                         platform && cmp->attach(platform) && cmp->start(platform);
+          -                            if (cmpOk) {
+          -                                compassUp++;
+          -                                sensorsUp |= 1u << 7;
+          -                            } else if (cmp) {
+          -                                if (platform) cmp->detach(platform);
+          -                                OSSafeReleaseNULL(cmp);
+          -                            }
+          -                        }
+          -                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u compass=%u)\n", sensorsUp, alsOk ? 1u : 0u, compassUp);
+          +                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u)\n", sensorsUp, alsOk ? 1u : 0u);
+                                   IOSleep(1000);
+          FUXIPATCH
+          git -C device/drivers/FuxiFtsTouch apply - <<'FUXIPATCH'
+          diff --git a/FuxiTouchProbe.cpp b/FuxiTouchProbe.cpp
+          --- a/FuxiTouchProbe.cpp
+          +++ b/FuxiTouchProbe.cpp
+          @@ -28,3 +28,4 @@
+           extern "C" void fuxi_hid_send_wake_pulse(void);
+          +extern "C" { volatile uint32_t fuxi_ttw_enabled = 1u; }
+           extern "C" void fuxi_cpufreq_wake(void);
+           extern "C" void fuxi_gpu_dcvs_wake(void);
+          @@ -524,3 +525,4 @@
+                           publish(s, n, pts, false);
+          -            } else if (ttwAct == FUXI_TTW_WAKE) {
+          +            } else if (ttwAct == FUXI_TTW_WAKE &&
+          +                       __atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[fuxi-touch] tap-to-wake #%u at raw=(%d,%d)\n",
+          FUXIPATCH
+          git -C device/drivers/QcomQshSensors apply - <<'FUXIPATCH'
+          diff --git a/fuxi_sensors.c b/fuxi_sensors.c
+          --- a/fuxi_sensors.c
+          +++ b/fuxi_sensors.c
+          @@ -93,4 +93,6 @@
+           static const char kMagBiasDir[] = "/private/var/db";
+           static const char kMagBiasPath[] = "/private/var/db/fuxi-mag-bias.bin";
+          +
+          +volatile uint32_t fuxi_rtw_enabled = 1u;
+ 
+           static uint64_t
+          @@ -267,3 +269,4 @@
+                   } else if (s->kind == PaganiSensorAccel) {
+          -            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL))) {
+          +            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL)) &&
+          +                __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
+          FUXIPATCH
+      - name: Use the runner LLVM utilities and Xcode SDK
         run: |
           set -euo pipefail
           df -h .
           export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          test "$(uname -m)" = arm64
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf blacktop/tap/ipsw unifdef zstd openssl@3 glslang erofs-utils
-          LLVM_PREFIX="$(brew --prefix llvm)"
-          "$LLVM_PREFIX/bin/clang" --version
-          for t in rustup rustc cmake ninja zstd; do command -v "$t"; done
-          LLD_PREFIX="$(brew --prefix lld)"
-          if [ ! -x "$LLD_PREFIX/bin/lld-link" ]; then
-            # The rust distribution ships a multicall LLVM linker.
-            LINKER="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
-            test -x "$LINKER"
-            LLD_PREFIX="$RUNNER_TEMP/lld"
-            mkdir -p "$LLD_PREFIX/bin"
-            ln -s "$LINKER" "$LLD_PREFIX/bin/lld-link"
+          prefix="$(brew --prefix llvm@20)"
+          test -x "$prefix/bin/llvm-objcopy"
+          bridge="$RUNNER_TEMP/llvm-tools"
+          mkdir -p "$bridge"
+          export REAL_BREW="$(command -v brew)"
+          for t in unifdef bison dtc mtools; do
+            if [ "$t" = unifdef ] && command -v unifdef; then continue; fi
+            brew list --versions "$t" >/dev/null || brew install "$t"
+          done
+          # Intel hosts already have lz4 and xz. Test the bottled utility
+          # before fetching firmware, without rebuilding CMake just for lz4.
+          if ! brew list --versions erofs-utils >/dev/null; then
+            brew list --versions lz4 xz
+            brew install --force-bottle --ignore-dependencies erofs-utils
           fi
+          export PATH="$(brew --prefix erofs-utils)/bin:$(brew --prefix erofs-utils)/sbin:$PATH"
+          command -v mcopy
+          fsck.erofs -V
+          cat > "$bridge/brew" <<'SCRIPT'
+          #!/bin/bash
+          if [[ "$*" == "--prefix llvm" ]]; then echo "$LLVM_PREFIX"; exit 0; fi
+          exec "$REAL_BREW" "$@"
+          SCRIPT
+          chmod +x "$bridge/brew"
+          for t in llvm-objcopy llvm-ar llvm-nm llvm-ranlib; do ln -s "$prefix/bin/$t" "$bridge/$t"; done
+          echo "REAL_BREW=$REAL_BREW" >> "$GITHUB_ENV"
+          echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$bridge" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/sbin" >> "$GITHUB_PATH"
+          for t in ninja cmake clang dtc unifdef; do command -v "$t"; done
+          xcrun clang --version
+      - name: Prepare Intel host tools for UEFI and the paired runtime
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in rustup rustc cmake ninja zstd pkg-config; do command -v "$t"; done
+          test -f "$(brew --prefix openssl@3)/include/openssl/ssl.h"
+          curl -fLsS --retry 3 https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz -o ipsw.tar.gz
+          echo '2d5f28e30846598c8ef9b1a222e3403b98da8b3154f274d4f39a0a18fbec3dae  ipsw.tar.gz' | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/ipsw-tools"
+          tar -xzf ipsw.tar.gz -C "$RUNNER_TEMP/ipsw-tools"
+          ipsw_bin="$(find "$RUNNER_TEMP/ipsw-tools" -type f -name ipsw | head -1)"
+          test -x "$ipsw_bin"
+          export PATH="$(dirname "$ipsw_bin"):$PATH"
+          echo "$(dirname "$ipsw_bin")" >> "$GITHUB_PATH"
+          ipsw version
+          # Use a matching LLVM 20 linker, independent of NativeMetal's Rust channel.
+          rustup toolchain install 1.89.0 --profile minimal
+          LINKER="$(rustc +1.89.0 --print sysroot)/lib/rustlib/x86_64-apple-darwin/bin/rust-lld"
+          test -x "$LINKER"
+          LLD_PREFIX="$RUNNER_TEMP/lld"
+          mkdir -p "$LLD_PREFIX/bin"
+          ln -s "$LINKER" "$LLD_PREFIX/bin/lld-link"
+          "$LLVM_PREFIX/bin/clang" --version
           "$LLD_PREFIX/bin/lld-link" --version
           BISON_PREFIX=$(brew --prefix bison)
           df -h .
@@ -332,17 +462,19 @@ jobs:
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
           done
           [ "$ok" = 1 ]
+          PYTHONPATH=UniXNU/scripts python3 -c 'import sys; from unixnu.util import validate_clang_bin; validate_clang_bin(sys.argv[1])' "$TOOLCHAIN_DIR"
 
       - name: Check official age release
         run: |
-          curl --fail --location --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o age.tar.gz
-          echo '4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876  age.tar.gz' | shasum -a 256 -c -
+          curl --fail --location --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz -o age.tar.gz
+          echo '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  age.tar.gz' | shasum -a 256 -c -
           tar -xzf age.tar.gz age/age
           ./age/age --version
       - name: Build paired boot and root images and seal locally on runner
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: "00000001"
+          UNIXNU_DATA_GIB: "195"
           UNIXNU_IOS_AIR_CACHE: "1"
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -353,6 +485,22 @@ jobs:
           bash scripts/package.sh --os "$OS_PROFILE" --page-size 16k --ram 24gb --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data
           out="$GITHUB_WORKSPACE/$WORK_DIR"
           cmp drivers/ShengUfs/RootLayout.h "$out/tree/drivers/ShengUfs/RootLayout.h"
+          test -s "$out/kernel/kernel.macho"
+          PYTHONPATH=../UniXNU/scripts python3 - "$out" <<'PY'
+          import hashlib,json,runpy,sys
+          from pathlib import Path
+          from unixnu.runtime import seed_uuid
+          out=Path(sys.argv[1])
+          seed=out/'runtime/data.dbr'
+          inputs=json.loads((out/'runtime/inputs.json').read_text())
+          assert inputs['inputs']['data_ramdisk']['sha256']==hashlib.sha256(seed.read_bytes()).hexdigest()
+          assert seed_uuid(out/'tree',seed)==inputs['data_volume_uuid']
+          assert ('CONFIG_XNU_OWNER_DATA_VOLUME_UUID="'+inputs['data_volume_uuid']+'"') in (out/'.config').read_text().splitlines()
+          packed=runpy.run_path(str(out/'tree/drivers/DarwinBoot/Test/packed_ramdisk.py'))
+          assert packed['regions'](seed.read_bytes())[0]==195*2**30
+          print('Verified Data seed, logical capacity and XNU configuration')
+          PY
+          df -h .
           python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE"
           raw="$out/userdata/userdata-root.img"
           test -s "$raw"
@@ -363,14 +511,60 @@ jobs:
           cp "$out/boot/boot-24gb.img" "$pack/boot-24gb.img"
           cp "$out/runtime/data.dbr" "$out/userdata/userdata-root.json" "$pack/"
           python3 scripts/make-sparse-root-image.py "$raw" "$pack/unixnu-root-sparse.img"
+          cp "$out/runtime/inputs.json" "$pack/"
+          cp "$out/kernel/kernel.macho" "$pack/"
           cd "$pack"
+          test "$(head -c 8 boot-24gb.img)" = 'ANDROID!'
+          python3 - <<'PY'
+          import hashlib,json,struct
+          from pathlib import Path
+          report=json.loads(Path('userdata-root.json').read_text())
+          assert report['userdata_bytes']==224*2**30 and report['hardware_tested'] is False
+          digest=hashlib.sha256()
+          with open('unixnu-root-sparse.img','rb') as f:
+              magic,major,minor,hs,cs,bs,blocks,n,crc=struct.unpack('<I4H4I',f.read(28))
+              assert (magic,major,minor,hs,cs,bs,crc)==(0xed26ff3a,1,0,28,12,4096,0)
+              assert blocks*bs==report['image_bytes'] and blocks*bs<=28*2**30-4194304
+              done=0
+              for _ in range(n):
+                  tag,_,count,size=struct.unpack('<HHII',f.read(12))
+                  assert count>0 and done+count<=blocks
+                  done+=count
+                  if tag==0xcac1:
+                      assert size==12+count*bs and size<=12+8*2**20
+                      data=f.read(count*bs)
+                      assert len(data)==count*bs
+                      digest.update(data)
+                  else:
+                      assert tag==0xcac2 and size==16
+                      pattern=f.read(4)
+                      assert len(pattern)==4
+                      while count:
+                          part=min(count,2048)
+                          digest.update(pattern*(part*1024))
+                          count-=part
+              assert done==blocks and not f.read(1)
+          assert digest.hexdigest()==report['image_sha256']
+          print('Verified sparse round trip, root image and partition bounds')
+          PY
           test -s boot-24gb.img
           test "$(stat -f %z boot-24gb.img)" -le 201326592
           printf '%s\n' "$UNIXNU_LAB_PASSWORD" > lab-password.txt
           printf '%s\n' "commit=$GITHUB_SHA" "target=unixnu first=65610496 last=124330751 sector=4096" "UNTESTED. Never write Android userdata." > target.txt
-          shasum -a 256 *.img *.dbr *.json *.txt > SHA256SUMS
+          shasum -a 256 kernel.macho *.img *.dbr *.json *.txt > SHA256SUMS
           tar -cf - . | "$GITHUB_WORKSPACE/age/age" -r age1g30vvmdns69cfn9f7sm3qmaf2ld9lam7h26jyn7lewdshzzh0d0skeunvv -o "$GITHUB_WORKSPACE/fuxi224.tar.age"
           test -s "$GITHUB_WORKSPACE/fuxi224.tar.age"
+          shasum -a 256 "$GITHUB_WORKSPACE/fuxi224.tar.age"
+      - name: Check build progress without uploading plaintext
+        if: always()
+        run: |
+          df -h .
+          if [ -d "$WORK_DIR/logs" ]; then
+            ls -lt "$WORK_DIR/logs" | head -10
+            for log in "$WORK_DIR/logs"/*.log; do
+              grep -Ei 'fatal error:|: error:|^error:|^undefined symbols|^ld: |^Traceback|^FileNotFoundError' "$log" | grep -Eiv 'password|token|secret|authorization' | cut -c1-200 | tail -5 || true
+            done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: fuxi-24gb-512gb-224GiB-UNTESTED-encrypted
