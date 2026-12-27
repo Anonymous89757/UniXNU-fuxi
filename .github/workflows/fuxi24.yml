@@ -1,4 +1,4 @@
-name: fuxi-24gb-512gb-experimental
+name: fuxi-24gb-dual-224GiB-encrypted
 on:
   push:
     branches: [fuxi-24gb-512gb]
@@ -44,9 +44,11 @@ jobs:
               p.write_text(s,encoding='utf-8',newline='\n')
 
           edit('device/board.toml',('12+256GB','24+512GB experimental'),
-               ('last_lba = 62165000','last_lba = 124331002'),
+               ('first_lba = 3110976','first_lba = 65610496'),
+               ('last_lba = 62165000','last_lba = 124330751'),
+               ('LUN 0 userdata partition','LUN 0 unixnu partition'),
                ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
-          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','3110976, 124331002, 4096'),
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','65610496, 124330751, 4096'),
                ('Unexpected 12+256GB','Unexpected 24+512GB'))
           sh=Path('device/scripts/package.sh')
           s=sh.read_text()
@@ -69,7 +71,7 @@ jobs:
           for i,section in enumerate(areas):
               if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
                   section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
-                  areas[i]=section.replace('limits = [','limits = ["Prior results refer to upstream hardware. This 24 GiB build uses an 8 GiB XNU window and LUN 0 userdata 3110976..124331002. No device boot verified.", ')
+                  areas[i]=section.replace('limits = [','limits = ["Experimental 8 GiB XNU window. Requires separate unixnu 65610496..124330751. Stock 32-entry GPT is full. No device boot verified.", ')
           port.write_text('[[area]]'.join(areas),newline='\n')
           for p in ('device/porting.toml','device/board.toml'):
               tomllib.loads(Path(p).read_text())
@@ -109,7 +111,8 @@ jobs:
           bash -n device/scripts/package.sh
           python3 uefi-fuxi/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/Test/test_memory_map.py
   package:
-    runs-on: macos-26-intel
+    needs: memory-test
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -125,7 +128,7 @@ jobs:
         with:
           persist-credentials: false
           repository: UniXNU/UniXNU
-          ref: main
+          ref: 1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v6
@@ -163,9 +166,11 @@ jobs:
               p.write_text(s,encoding='utf-8',newline='\n')
 
           edit('device/board.toml',('12+256GB','24+512GB experimental'),
-               ('last_lba = 62165000','last_lba = 124331002'),
+               ('first_lba = 3110976','first_lba = 65610496'),
+               ('last_lba = 62165000','last_lba = 124330751'),
+               ('LUN 0 userdata partition','LUN 0 unixnu partition'),
                ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
-          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','3110976, 124331002, 4096'),
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','65610496, 124330751, 4096'),
                ('Unexpected 12+256GB','Unexpected 24+512GB'))
           sh=Path('device/scripts/package.sh')
           s=sh.read_text()
@@ -188,7 +193,7 @@ jobs:
           for i,section in enumerate(areas):
               if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
                   section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
-                  areas[i]=section.replace('limits = [','limits = ["Prior results refer to upstream hardware. This 24 GiB build uses an 8 GiB XNU window and LUN 0 userdata 3110976..124331002. No device boot verified.", ')
+                  areas[i]=section.replace('limits = [','limits = ["Experimental 8 GiB XNU window. Requires separate unixnu 65610496..124330751. Stock 32-entry GPT is full. No device boot verified.", ')
           port.write_text('[[area]]'.join(areas),newline='\n')
           for p in ('device/porting.toml','device/board.toml'):
               tomllib.loads(Path(p).read_text())
@@ -223,6 +228,32 @@ jobs:
                           assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address+d.Length > low_end for d in dyn_descs)'''),
                ("'-fsanitize=undefined', '-fno-sanitize-recover=all'", "'-fsanitize=undefined', '-fsanitize-trap=undefined'"))
 
+      - name: Require the separate 224 GiB unixnu partition, with no Android fallback
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          import subprocess, tomllib
+          ufs=Path("device/drivers/ShengUfs")
+          assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=ufs,text=True).strip()=="d9cdb02ce0f9a601224612cbbc791dc71c101801"
+          geometry=tomllib.loads(Path("device/board.toml").read_text())["userdata"]
+          assert geometry == dict(first_lba=65610496,last_lba=124330751,lba_bytes=4096)
+          src=ufs/"RootLayout.h"
+          s=src.read_text()
+          old='static const char wanted[] = "userdata";'
+          marker='  gRootDiagnostic.first = layout->userdataFirst;'
+          assert s.count(old)==s.count(marker)==1
+          s=s.replace(old,'static const char wanted[] = "unixnu";')
+          s=s.replace(marker,'''  if (layout->userdataFirst != 65610496ULL || layout->userdataLast != 124330751ULL) {
+              *why = "unexpected unixnu bounds";
+              return false;
+            }
+          '''+marker)
+          src.write_text(s.replace("userdata partition","unixnu partition"))
+          gen=Path("UniXNU/scripts/unixnu/userdata.py")
+          s=gen.read_text()
+          assert s.count("fastboot flash userdata ")==1
+          gen.write_text(s.replace("fastboot flash userdata ","DO NOT FLASH: offline unixnu candidate "))
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -246,10 +277,12 @@ jobs:
           set -euo pipefail
           df -h .
           export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          test "$(uname -m)" = arm64
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf blacktop/tap/ipsw unifdef zstd openssl@3 glslang erofs-utils
+          LLVM_PREFIX="$(brew --prefix llvm)"
           "$LLVM_PREFIX/bin/clang" --version
           for t in rustup rustc cmake ninja zstd; do command -v "$t"; done
-          LLD_PREFIX="$LLVM_PREFIX"
+          LLD_PREFIX="$(brew --prefix lld)"
           if [ ! -x "$LLD_PREFIX/bin/lld-link" ]; then
             # The rust distribution ships a multicall LLVM linker.
             LINKER="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
@@ -259,7 +292,6 @@ jobs:
             ln -s "$LINKER" "$LLD_PREFIX/bin/lld-link"
           fi
           "$LLD_PREFIX/bin/lld-link" --version
-          brew install dtc mtools bison pkgconf blacktop/tap/ipsw unifdef glslang erofs-utils
           BISON_PREFIX=$(brew --prefix bison)
           df -h .
           {
@@ -300,23 +332,48 @@ jobs:
           done
           [ "$ok" = 1 ]
 
-      - name: Compile experimental 24 GiB boot image only
+      - name: Check official age release
+        run: |
+          curl --fail --location --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o age.tar.gz
+          echo '4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876  age.tar.gz' | shasum -a 256 -c -
+          tar -xzf age.tar.gz age/age
+          ./age/age --version
+      - name: Build paired boot and root images and seal locally on runner
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: "00000001"
           UNIXNU_IOS_AIR_CACHE: "1"
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          umask 077
+          export UNIXNU_LAB_PASSWORD="$(openssl rand -hex 18)"
+          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
           bash scripts/package.sh --os "$OS_PROFILE" --page-size 16k --ram 24gb --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data
-          cd "../$WORK_DIR/boot"
+          out="$GITHUB_WORKSPACE/$WORK_DIR"
+          cmp drivers/ShengUfs/RootLayout.h "$out/tree/drivers/ShengUfs/RootLayout.h"
+          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE"
+          raw="$out/userdata/userdata-root.img"
+          test -s "$raw"
+          test "$(stat -f %z "$raw")" -le $((28*1073741824-4194304))
+          test "$(head -c 8 "$raw")" = SHNGROOT
+          pack="$RUNNER_TEMP/dual224"
+          mkdir "$pack"
+          cp "$out/boot/boot-24gb.img" "$pack/boot-24gb.img"
+          cp "$out/runtime/data.dbr" "$out/userdata/userdata-root.json" "$pack/"
+          python3 scripts/make-sparse-root-image.py "$raw" "$pack/unixnu-root-sparse.img"
+          cd "$pack"
           test -s boot-24gb.img
           test "$(stat -f %z boot-24gb.img)" -le 201326592
-          shasum -a 256 boot-24gb.img > SHA256SUMS
+          printf '%s\n' "$UNIXNU_LAB_PASSWORD" > lab-password.txt
+          printf '%s\n' "commit=$GITHUB_SHA" "target=unixnu first=65610496 last=124330751 sector=4096" "UNTESTED. Never write Android userdata." > target.txt
+          shasum -a 256 *.img *.dbr *.json *.txt > SHA256SUMS
+          tar -cf - . | "$GITHUB_WORKSPACE/age/age" -r age1g30vvmdns69cfn9f7sm3qmaf2ld9lam7h26jyn7lewdshzzh0d0skeunvv -o "$GITHUB_WORKSPACE/fuxi224.tar.age"
+          test -s "$GITHUB_WORKSPACE/fuxi224.tar.age"
       - uses: actions/upload-artifact@v4
         with:
-          name: fuxi-24gb-512gb-EXPERIMENTAL-boot-only
+          name: fuxi-24gb-512gb-224GiB-UNTESTED-encrypted
+          compression-level: 0
           retention-days: 3
           if-no-files-found: error
-          path: |
-            ${{ env.WORK_DIR }}/boot/boot-24gb.img
-            ${{ env.WORK_DIR }}/boot/SHA256SUMS
+          path: fuxi224.tar.age
