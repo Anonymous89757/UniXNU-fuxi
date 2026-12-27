@@ -3,6 +3,7 @@ on:
   push:
     branches: [fuxi-24gb-512gb]
     paths: [.github/workflows/fuxi24.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
