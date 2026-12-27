@@ -10,12 +10,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           path: device
           submodules: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           repository: UniXNU/uefi-fuxi
@@ -24,6 +24,9 @@ jobs:
           submodules: false
           clean: false
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Apply experimental 24 GiB and 512 GB configuration to build directories
         shell: python3 {0}
         run: |
@@ -106,32 +109,32 @@ jobs:
           bash -n device/scripts/package.sh
           python3 uefi-fuxi/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/Test/test_memory_map.py
   package:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       OS_PROFILE: ios-27.0.1-24A446-v57ap
       WORK_DIR: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           path: device
           submodules: recursive
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           repository: UniXNU/UniXNU
           ref: main
           path: UniXNU
           submodules: recursive
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           repository: UniXNU/NativeMetal
           ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
           path: NativeMetal
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           repository: UniXNU/uefi-fuxi
@@ -140,6 +143,9 @@ jobs:
           submodules: false
           clean: false
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Apply experimental 24 GiB and 512 GB configuration to build directories
         shell: python3 {0}
         run: |
