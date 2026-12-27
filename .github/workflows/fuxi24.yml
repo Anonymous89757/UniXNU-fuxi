@@ -243,16 +243,25 @@ jobs:
 
       - name: tools
         run: |
-          if [ "${{ runner.environment }}" != "self-hosted" ]; then
-            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang erofs-utils
-            LLVM_PREFIX=$(brew --prefix llvm)
-            LLD_PREFIX=$(brew --prefix lld)
-            BISON_PREFIX=$(brew --prefix bison)
-          else
-            LLVM_PREFIX="/usr/local/opt/llvm"
-            LLD_PREFIX="/usr/local/opt/lld"
-            BISON_PREFIX="/usr/local/opt/bison"
+          set -euo pipefail
+          df -h .
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          "$LLVM_PREFIX/bin/clang" --version
+          for t in rustup rustc cmake ninja zstd; do command -v "$t"; done
+          LLD_PREFIX="$LLVM_PREFIX"
+          if [ ! -x "$LLD_PREFIX/bin/lld-link" ]; then
+            # The rust distribution ships a multicall LLVM linker.
+            LINKER="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+            test -x "$LINKER"
+            LLD_PREFIX="$RUNNER_TEMP/lld"
+            mkdir -p "$LLD_PREFIX/bin"
+            ln -s "$LINKER" "$LLD_PREFIX/bin/lld-link"
           fi
+          "$LLD_PREFIX/bin/lld-link" --version
+          brew install dtc mtools bison pkgconf blacktop/tap/ipsw unifdef glslang erofs-utils
+          BISON_PREFIX=$(brew --prefix bison)
+          df -h .
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
