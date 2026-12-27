@@ -1,0 +1,307 @@
+name: fuxi-24gb-512gb-experimental
+on:
+  push:
+    branches: [fuxi-24gb-512gb]
+    paths: [.github/workflows/fuxi24.yml]
+permissions:
+  contents: read
+jobs:
+  memory-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: device
+          submodules: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - name: Apply experimental 24 GiB and 512 GB configuration to build directories
+        shell: python3 {0}
+        run: |
+          """Apply only to clean checkouts at the pinned revisions. No device access."""
+          from pathlib import Path
+          import re, tomllib
+
+          def edit(path, *changes):
+              p=Path(path)
+              s=p.read_text(encoding='utf-8')
+              for old,new in changes:
+                  if s.count(old)!=1:
+                      raise ValueError((p,old))
+                  s=s.replace(old,new)
+              p.write_text(s,encoding='utf-8',newline='\n')
+
+          edit('device/board.toml',('12+256GB','24+512GB experimental'),
+               ('last_lba = 62165000','last_lba = 124331002'),
+               ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','3110976, 124331002, 4096'),
+               ('Unexpected 12+256GB','Unexpected 24+512GB'))
+          sh=Path('device/scripts/package.sh')
+          s=sh.read_text()
+          s=s[:s.index('case "$RAM_RAW" in')] + '''case "$RAM_RAW" in
+            24|24gb|24GB) RAM_LABEL="24gb"; RAM_TARGETS=(24) ;;
+            *) echo "This experimental checkout requires --ram 24gb" >&2; exit 2 ;;
+          esac
+          ''' + s[s.index('PRIMARY_RAM_GB='):]
+          s=s.replace('12gb|8gb|all','24gb').replace('12gb','24gb').replace('24gb, 8gb, or all','24gb')
+          sh.write_text(s,newline='\n')
+          dts=Path('device/dts/fuxi.dts')
+          s=dts.read_text()
+          s=s[:s.index('// Xiaomi 13,')] + '''// Xiaomi 13, 24 GiB modification. Keep the original XNU window.
+          ''' + s[s.index('/ {'):]
+          s=s[:s.index('    // Single contiguous')] + '''    // Android System RAM 0x8c0000000..0xdffffefff includes this 8 GiB window.
+                  ''' + s[s.index('reg = <0x8 0xc0004000'):]
+          dts.write_text(s,newline='\n')
+          port=Path('device/porting.toml')
+          areas=port.read_text().split('[[area]]')
+          for i,section in enumerate(areas):
+              if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
+                  section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
+                  areas[i]=section.replace('limits = [','limits = ["Prior results refer to upstream hardware. This 24 GiB build uses an 8 GiB XNU window and LUN 0 userdata 3110976..124331002. No device boot verified.", ')
+          port.write_text('[[area]]'.join(areas),newline='\n')
+          for p in ('device/porting.toml','device/board.toml'):
+              tomllib.loads(Path(p).read_text())
+
+          base=Path('uefi-fuxi/Platforms/Xiaomi/fuxiPkg')
+          mm=base/'Library/MemoryMapLib'
+          edit(base/'fuxi.dsc',('!if $(FUXI_RAM_GB) == 16','''!if $(FUXI_RAM_GB) == 24
+            *_*_AARCH64_CC_FLAGS = -DFUXI_24GB_MEMORY_MAP=1
+          !elseif $(FUXI_RAM_GB) == 16'''),('8, 12, or 16','8, 12, 16, or 24'))
+          edit(mm/'MemoryMapLib.c',
+               ('defined(FUXI_16GB_MEMORY_MAP)) > 1','defined(FUXI_16GB_MEMORY_MAP) + defined(FUXI_24GB_MEMORY_MAP)) > 1'),
+               ('#error "Select at most one of FUXI_8GB_MEMORY_MAP, FUXI_12GB_MEMORY_MAP, or FUXI_16GB_MEMORY_MAP"','#error "Select at most one FUXI memory map"'),
+               ('#if defined(FUXI_16GB_MEMORY_MAP)','''#if defined(FUXI_24GB_MEMORY_MAP)
+          // Conservative fallback: omit the small disjoint low segment. Keep only
+          // the original XNU handoff capacity in the measured 21 GiB upper bank.
+          #define FUXI_BANK1_LOW_SIZE   0x35B00000ULL
+          #define FUXI_BANK1_HIGH_SIZE  0x200200000ULL
+          #elif defined(FUXI_16GB_MEMORY_MAP)'''),
+               ('if (HighMaxEnd > 0xB00000000ULL) {','''if (HighMaxEnd == 0xE00000000ULL) {
+              Bank1LowEnd = 0x8B5B00000ULL; // 24 GiB, exclude gap and second low segment
+            } else if (HighMaxEnd > 0xB00000000ULL) {'''))
+          edit(mm/'Test/test_memory_map.py',
+               ("    skus = [","""    skus = [
+                  (24, '-DFUXI_24GB_MEMORY_MAP=1', 0x35B00000, 0x8B5B00000, 0x540000000, 0xE00000000, 0xDFA000000),"""),
+               ('            res_nodes = [','''            if ram_gb == 24:
+                          mem_ranges[-1:] = [(0x8C0000000,0x140000000), (0xA00000000,0x400000000), (0x8B5D00000,0x1E00000)]
+                          assert any(d.Address == 0x880000000 and d.Length == low_sz for d in static_descs)
+                          assert any(d.Address == 0x8C0000000 and d.Length == 0x200200000 for d in static_descs)
+                      res_nodes = ['''),
+               ('            validate_no_overlaps(dyn_descs)','''            validate_no_overlaps(dyn_descs)
+                      if ram_gb == 24:
+                          assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address+d.Length > low_end for d in dyn_descs)'''),
+               ("'-fsanitize=undefined', '-fno-sanitize-recover=all'", "'-fsanitize=undefined', '-fsanitize-trap=undefined'"))
+
+      - name: Exercise UEFI descriptors and static fallback
+        run: |
+          bash -n device/scripts/package.sh
+          python3 uefi-fuxi/Platforms/Xiaomi/fuxiPkg/Library/MemoryMapLib/Test/test_memory_map.py
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+      WORK_DIR: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - name: Apply experimental 24 GiB and 512 GB configuration to build directories
+        shell: python3 {0}
+        run: |
+          """Apply only to clean checkouts at the pinned revisions. No device access."""
+          from pathlib import Path
+          import re, tomllib
+
+          def edit(path, *changes):
+              p=Path(path)
+              s=p.read_text(encoding='utf-8')
+              for old,new in changes:
+                  if s.count(old)!=1:
+                      raise ValueError((p,old))
+                  s=s.replace(old,new)
+              p.write_text(s,encoding='utf-8',newline='\n')
+
+          edit('device/board.toml',('12+256GB','24+512GB experimental'),
+               ('last_lba = 62165000','last_lba = 124331002'),
+               ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','3110976, 124331002, 4096'),
+               ('Unexpected 12+256GB','Unexpected 24+512GB'))
+          sh=Path('device/scripts/package.sh')
+          s=sh.read_text()
+          s=s[:s.index('case "$RAM_RAW" in')] + '''case "$RAM_RAW" in
+            24|24gb|24GB) RAM_LABEL="24gb"; RAM_TARGETS=(24) ;;
+            *) echo "This experimental checkout requires --ram 24gb" >&2; exit 2 ;;
+          esac
+          ''' + s[s.index('PRIMARY_RAM_GB='):]
+          s=s.replace('12gb|8gb|all','24gb').replace('12gb','24gb').replace('24gb, 8gb, or all','24gb')
+          sh.write_text(s,newline='\n')
+          dts=Path('device/dts/fuxi.dts')
+          s=dts.read_text()
+          s=s[:s.index('// Xiaomi 13,')] + '''// Xiaomi 13, 24 GiB modification. Keep the original XNU window.
+          ''' + s[s.index('/ {'):]
+          s=s[:s.index('    // Single contiguous')] + '''    // Android System RAM 0x8c0000000..0xdffffefff includes this 8 GiB window.
+                  ''' + s[s.index('reg = <0x8 0xc0004000'):]
+          dts.write_text(s,newline='\n')
+          port=Path('device/porting.toml')
+          areas=port.read_text().split('[[area]]')
+          for i,section in enumerate(areas):
+              if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
+                  section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
+                  areas[i]=section.replace('limits = [','limits = ["Prior results refer to upstream hardware. This 24 GiB build uses an 8 GiB XNU window and LUN 0 userdata 3110976..124331002. No device boot verified.", ')
+          port.write_text('[[area]]'.join(areas),newline='\n')
+          for p in ('device/porting.toml','device/board.toml'):
+              tomllib.loads(Path(p).read_text())
+
+          base=Path('uefi-fuxi/Platforms/Xiaomi/fuxiPkg')
+          mm=base/'Library/MemoryMapLib'
+          edit(base/'fuxi.dsc',('!if $(FUXI_RAM_GB) == 16','''!if $(FUXI_RAM_GB) == 24
+            *_*_AARCH64_CC_FLAGS = -DFUXI_24GB_MEMORY_MAP=1
+          !elseif $(FUXI_RAM_GB) == 16'''),('8, 12, or 16','8, 12, 16, or 24'))
+          edit(mm/'MemoryMapLib.c',
+               ('defined(FUXI_16GB_MEMORY_MAP)) > 1','defined(FUXI_16GB_MEMORY_MAP) + defined(FUXI_24GB_MEMORY_MAP)) > 1'),
+               ('#error "Select at most one of FUXI_8GB_MEMORY_MAP, FUXI_12GB_MEMORY_MAP, or FUXI_16GB_MEMORY_MAP"','#error "Select at most one FUXI memory map"'),
+               ('#if defined(FUXI_16GB_MEMORY_MAP)','''#if defined(FUXI_24GB_MEMORY_MAP)
+          // Conservative fallback: omit the small disjoint low segment. Keep only
+          // the original XNU handoff capacity in the measured 21 GiB upper bank.
+          #define FUXI_BANK1_LOW_SIZE   0x35B00000ULL
+          #define FUXI_BANK1_HIGH_SIZE  0x200200000ULL
+          #elif defined(FUXI_16GB_MEMORY_MAP)'''),
+               ('if (HighMaxEnd > 0xB00000000ULL) {','''if (HighMaxEnd == 0xE00000000ULL) {
+              Bank1LowEnd = 0x8B5B00000ULL; // 24 GiB, exclude gap and second low segment
+            } else if (HighMaxEnd > 0xB00000000ULL) {'''))
+          edit(mm/'Test/test_memory_map.py',
+               ("    skus = [","""    skus = [
+                  (24, '-DFUXI_24GB_MEMORY_MAP=1', 0x35B00000, 0x8B5B00000, 0x540000000, 0xE00000000, 0xDFA000000),"""),
+               ('            res_nodes = [','''            if ram_gb == 24:
+                          mem_ranges[-1:] = [(0x8C0000000,0x140000000), (0xA00000000,0x400000000), (0x8B5D00000,0x1E00000)]
+                          assert any(d.Address == 0x880000000 and d.Length == low_sz for d in static_descs)
+                          assert any(d.Address == 0x8C0000000 and d.Length == 0x200200000 for d in static_descs)
+                      res_nodes = ['''),
+               ('            validate_no_overlaps(dyn_descs)','''            validate_no_overlaps(dyn_descs)
+                      if ram_gb == 24:
+                          assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address+d.Length > low_end for d in dyn_descs)'''),
+               ("'-fsanitize=undefined', '-fno-sanitize-recover=all'", "'-fsanitize=undefined', '-fsanitize-trap=undefined'"))
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          if [ "${{ runner.environment }}" != "self-hosted" ]; then
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang erofs-utils
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+          else
+            LLVM_PREFIX="/usr/local/opt/llvm"
+            LLD_PREFIX="/usr/local/opt/lld"
+            BISON_PREFIX="/usr/local/opt/bison"
+          fi
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd fsck.erofs; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Compile experimental 24 GiB boot image only
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: "00000001"
+          UNIXNU_IOS_AIR_CACHE: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/package.sh --os "$OS_PROFILE" --page-size 16k --ram 24gb --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data
+          cd "../$WORK_DIR/boot"
+          test -s boot-24gb.img
+          test "$(stat -f %z boot-24gb.img)" -le 201326592
+          shasum -a 256 boot-24gb.img > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fuxi-24gb-512gb-EXPERIMENTAL-boot-only
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ env.WORK_DIR }}/boot/boot-24gb.img
+            ${{ env.WORK_DIR }}/boot/SHA256SUMS
