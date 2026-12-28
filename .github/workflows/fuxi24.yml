@@ -389,7 +389,10 @@ jobs:
           exec "$REAL_BREW" "$@"
           SCRIPT
           chmod +x "$bridge/brew"
-          for t in llvm-objcopy llvm-ar llvm-nm llvm-ranlib; do ln -s "$prefix/bin/$t" "$bridge/$t"; done
+          for t in llvm-objcopy llvm-ar llvm-nm llvm-ranlib llvm-size llvm-readelf llvm-objdump llvm-mc; do
+            test -x "$prefix/bin/$t"
+            ln -s "$prefix/bin/$t" "$bridge/$t"
+          done
           echo "REAL_BREW=$REAL_BREW" >> "$GITHUB_ENV"
           echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "$bridge" >> "$GITHUB_PATH"
@@ -479,6 +482,18 @@ jobs:
           [ "$ok" = 1 ]
           PYTHONPATH=UniXNU/scripts python3 -c 'import sys; from unixnu.util import validate_clang_bin; validate_clang_bin(sys.argv[1])' "$TOOLCHAIN_DIR"
 
+      - name: Smoke-test the ARM64 payload toolchain
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          printf '%s\n' 'void probe(void) {}' > payload.c
+          clang --target=aarch64-none-elf -ffreestanding -fno-pic -Oz -c payload.c -o payload.o
+          llvm-size --format=berkeley payload.o
+          ld.lld -e probe -Ttext=0x10000 payload.o -o payload.elf
+          llvm-readelf -S payload.elf | grep -F '.text'
+          llvm-nm payload.elf | grep -w probe
+          llvm-objcopy -O binary -j .text payload.elf payload.bin
+          test -s payload.bin
       - name: Check official age release
         run: |
           curl --fail --location --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz -o age.tar.gz
@@ -497,6 +512,29 @@ jobs:
           umask 077
           export UNIXNU_LAB_PASSWORD="$(openssl rand -hex 18)"
           echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          out="$GITHUB_WORKSPACE/$WORK_DIR"
+          # Keep the paired files private if a later packaging step fails.
+          function preserve_pair {
+            local status=$?
+            trap - EXIT
+            if [ "$status" -ne 0 ] && [ -s "$out/kernel/kernel.macho" ] && [ -s "$out/runtime/inputs.json" ] && [ -s "$out/runtime/data.dbr" ]; then
+              (
+                cd "$out"
+                printf '%s\n' "DIAGNOSTIC ONLY - NOT INSTALLABLE" "commit=$GITHUB_SHA" > diagnostic.txt
+                printf '%s\n' "$UNIXNU_LAB_PASSWORD" > lab-password.txt
+                files=(kernel/kernel.macho runtime/data.dbr runtime/inputs.json diagnostic.txt lab-password.txt)
+                for f in kernel/kernel.json payload/payload.json boot/boot-24gb.img boot/boot.img; do
+                  if [ -s "$f" ]; then files+=("$f"); fi
+                done
+                shasum -a 256 "${files[@]}" > SHA256SUMS
+                tar -cf - SHA256SUMS "${files[@]}" | "$GITHUB_WORKSPACE/age/age" -r age1g30vvmdns69cfn9f7sm3qmaf2ld9lam7h26jyn7lewdshzzh0d0skeunvv -o "$RUNNER_TEMP/diagnostic.partial"
+                mv "$RUNNER_TEMP/diagnostic.partial" "$GITHUB_WORKSPACE/diagnostic.tar.age"
+                shasum -a 256 "$GITHUB_WORKSPACE/diagnostic.tar.age"
+              )
+            fi
+            exit "$status"
+          }
+          trap preserve_pair EXIT
           bash scripts/package.sh --os "$OS_PROFILE" --page-size 16k --ram 24gb --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data
           out="$GITHUB_WORKSPACE/$WORK_DIR"
           cmp drivers/ShengUfs/RootLayout.h "$out/tree/drivers/ShengUfs/RootLayout.h"
@@ -590,3 +628,13 @@ jobs:
           retention-days: 3
           if-no-files-found: error
           path: fuxi224.tar.age
+
+      - name: Preserve encrypted diagnostic pair only after a failed build
+        if: failure() && hashFiles('diagnostic.tar.age') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuxi224-INCOMPLETE-DIAGNOSTIC-encrypted
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+          path: diagnostic.tar.age
