@@ -414,6 +414,18 @@ jobs:
           export PATH="$(dirname "$ipsw_bin"):$PATH"
           echo "$(dirname "$ipsw_bin")" >> "$GITHUB_PATH"
           ipsw version
+          # Mesa requires a native GLSL to SPIR-V compiler, even for the NativeMetal backend.
+          curl -fLsS --retry 3 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz -o glslang.tar.gz
+          echo 'acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972  glslang.tar.gz' | shasum -a 256 -c -
+          glsl="$RUNNER_TEMP/glslang"
+          mkdir -p "$glsl"
+          tar -xzf glslang.tar.gz -C "$glsl" bin/glslang bin/glslangValidator
+          export PATH="$glsl/bin:$PATH"
+          echo "$glsl/bin" >> "$GITHUB_PATH"
+          glslangValidator --version
+          printf '%s\n' '#version 450' 'void main() { gl_Position = vec4(0.0); }' > "$glsl/probe.vert"
+          glslangValidator -V "$glsl/probe.vert" -o "$glsl/probe.spv"
+          test -s "$glsl/probe.spv"
           # Use a matching LLVM 20 linker, independent of NativeMetal's Rust channel.
           rustup toolchain install 1.89.0 --profile minimal
           LINKER="$(rustc +1.89.0 --print sysroot)/lib/rustlib/x86_64-apple-darwin/bin/rust-lld"
