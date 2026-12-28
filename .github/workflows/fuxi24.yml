@@ -425,7 +425,7 @@ jobs:
           glslangValidator --version
           printf '%s\n' '#version 450' 'void main() { gl_Position = vec4(0.0); }' > "$glsl/probe.vert"
           glslangValidator -V "$glsl/probe.vert" -o "$glsl/probe.spv"
-          test -s "$glsl/probe.spv"
+          python3 -c 'import sys, pathlib; assert pathlib.Path(sys.argv[1]).read_bytes()[:4].hex() == "03022307"' "$glsl/probe.spv"
           # Use a matching LLVM 20 linker, independent of NativeMetal's Rust channel.
           rustup toolchain install 1.89.0 --profile minimal
           LINKER="$(rustc +1.89.0 --print sysroot)/lib/rustlib/x86_64-apple-darwin/bin/rust-lld"
