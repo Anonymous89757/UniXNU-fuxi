@@ -1,0 +1,1907 @@
+--- a/package/CpuFreqProbe.cpp
++++ b/package/CpuFreqProbe.cpp
+@@ -296,7 +296,7 @@
+ };
+ Levels gLevels[3];
+ uint32_t gFloorKHz;
+-uint32_t gEFloorKHz = 768000;
++uint32_t gEFloorKHz = 595200;
+ unsigned gBoostMs, gFrameMs, gFramePct, gFramePctP, gFramePctPrime;
+ bool gHidBoost = true;
+ bool gD0HidBoost = true;
+@@ -1054,8 +1054,8 @@
+         }
+         const sheng_cpufreq_policy prePolicy = currentPolicy();
+         const bool prePanelOff = readPanelOff() != 0;
+-        const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
+-            ? 32u : prePolicy.poll_idle_ms;
++        const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 50u)
++            ? 50u : prePolicy.poll_idle_ms;
+         const uint32_t sleepMs = active ? prePolicy.poll_active_ms : idleSleepMs;
+         if (!prePanelOff && !active && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs) {
+             const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
+@@ -1397,7 +1397,8 @@
+                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+             } else if (want < cur[d]) {
+                 downNs[d] += ns;
+-                const uint64_t downHoldNs = (!gThermalLegacy && heavyFraming && d == 2) ? 160000000ull : 64000000ull;
++                const uint64_t downHoldNs = (!gThermalLegacy && heavyFraming && d == 2) ? 160000000ull
++                                          : (heavyFraming ? 64000000ull : 32000000ull);
+                 const bool forceDrop = (cur[d] == l.count && !boostAllowed) ||
+                                        thermalUrgent ||
+                                        (cur[d] > effMax && !(cur[d] == l.count && boostAllowed));
+@@ -1447,7 +1448,8 @@
+                     l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
+                 } else if (wantL3 < l3Cur) {
+                     l3DownNs += ns;
+-                    if (policy.l3_mode == SHENG_CPUFREQ_L3_MIN || panelOff || l3Cur > maxL3 || l3DownNs >= 64000000ull) {
++                    const uint64_t l3DownHoldNs = heavyFraming ? 64000000ull : 32000000ull;
++                    if (policy.l3_mode == SHENG_CPUFREQ_L3_MIN || panelOff || l3Cur > maxL3 || l3DownNs >= l3DownHoldNs) {
+                         l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
+                     }
+                 } else {
+@@ -1516,7 +1518,7 @@
+             reclaimMemBcmInFlight();
+             memTier = gMemBcm.tier;
+             const uint64_t memDownHoldNs = (!heavyFraming && !activeGpuLoad && brightSave)
+-                ? 240000000ull : 960000000ull;
++                ? 120000000ull : 960000000ull;
+             uint32_t wantTier = sheng_cpufreq_mem_tier(
+                 panelOff ? 0 : 1, heavyFraming ? 1 : 0, boost ? 1 : 0,
+                 (uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2], sumBusyPm);
+@@ -1719,7 +1721,7 @@
+ }
+ 
+ extern "C" void sheng_cpufreq_probe(void) {
+-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
++    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 595, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
+     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
+--- a/package/FuxiAdc5Therm.h
++++ b/package/FuxiAdc5Therm.h
+@@ -155,49 +155,52 @@
+     int32_t temp_mc;
+ };
+ 
++/* Exact 100 kOhm NTC LUT in true millidegrees Celsius (degC * 1000, -40 C to +127 C).
++ * Resistance values from QTI ADC5 Gen3 adcmap7_100k (R25 = 100000 Ohm -> 25000 mC);
++ * temperatures converted from QTI Q10 (degC * 1024) to exact millidegrees Celsius (degC * 1000). */
+ static const struct sheng_adc5_map_pt kShengAdcmap7_100k[168] SHENG_ADC5_RO_CONST = {
+-    { 4250657, -40960 }, { 3962085, -39936 }, { 3694875, -38912 }, { 3447322, -37888 },
+-    { 3217867, -36864 }, { 3005082, -35840 }, { 2807660, -34816 }, { 2624405, -33792 },
+-    { 2454218, -32768 }, { 2296094, -31744 }, { 2149108, -30720 }, { 2012414, -29696 },
+-    { 1885232, -28672 }, { 1766846, -27648 }, { 1656598, -26624 }, { 1553884, -25600 },
+-    { 1458147, -24576 }, { 1368873, -23552 }, { 1285590, -22528 }, { 1207863, -21504 },
+-    { 1135290, -20480 }, { 1067501, -19456 }, { 1004155, -18432 }, {  944935, -17408 },
+-    {  889550, -16384 }, {  837731, -15360 }, {  789229, -14336 }, {  743813, -13312 },
+-    {  701271, -12288 }, {  661405, -11264 }, {  624032, -10240 }, {  588982,  -9216 },
+-    {  556100,  -8192 }, {  525239,  -7168 }, {  496264,  -6144 }, {  469050,  -5120 },
+-    {  443480,  -4096 }, {  419448,  -3072 }, {  396851,  -2048 }, {  375597,  -1024 },
+-    {  355598,      0 }, {  336775,   1024 }, {  319052,   2048 }, {  302359,   3072 },
+-    {  286630,   4096 }, {  271806,   5120 }, {  257829,   6144 }, {  244646,   7168 },
+-    {  232209,   8192 }, {  220471,   9216 }, {  209390,  10240 }, {  198926,  11264 },
+-    {  189040,  12288 }, {  179698,  13312 }, {  170868,  14336 }, {  162519,  15360 },
+-    {  154622,  16384 }, {  147150,  17408 }, {  140079,  18432 }, {  133385,  19456 },
+-    {  127046,  20480 }, {  121042,  21504 }, {  115352,  22528 }, {  109960,  23552 },
+-    {  104848,  24576 }, {  100000,  25600 }, {   95402,  26624 }, {   91038,  27648 },
+-    {   86897,  28672 }, {   82965,  29696 }, {   79232,  30720 }, {   75686,  31744 },
+-    {   72316,  32768 }, {   69114,  33792 }, {   66070,  34816 }, {   63176,  35840 },
+-    {   60423,  36864 }, {   57804,  37888 }, {   55312,  38912 }, {   52940,  39936 },
+-    {   50681,  40960 }, {   48531,  41984 }, {   46482,  43008 }, {   44530,  44032 },
+-    {   42670,  45056 }, {   40897,  46080 }, {   39207,  47104 }, {   37595,  48128 },
+-    {   36057,  49152 }, {   34590,  50176 }, {   33190,  51200 }, {   31853,  52224 },
+-    {   30577,  53248 }, {   29358,  54272 }, {   28194,  55296 }, {   27082,  56320 },
+-    {   26020,  57344 }, {   25004,  58368 }, {   24033,  59392 }, {   23104,  60416 },
+-    {   22216,  61440 }, {   21367,  62464 }, {   20554,  63488 }, {   19776,  64512 },
+-    {   19031,  65536 }, {   18318,  66560 }, {   17636,  67584 }, {   16982,  68608 },
+-    {   16355,  69632 }, {   15755,  70656 }, {   15180,  71680 }, {   14628,  72704 },
+-    {   14099,  73728 }, {   13592,  74752 }, {   13106,  75776 }, {   12640,  76800 },
+-    {   12192,  77824 }, {   11762,  78848 }, {   11350,  79872 }, {   10954,  80896 },
+-    {   10574,  81920 }, {   10209,  82944 }, {    9858,  83968 }, {    9521,  84992 },
+-    {    9197,  86016 }, {    8886,  87040 }, {    8587,  88064 }, {    8299,  89088 },
+-    {    8023,  90112 }, {    7757,  91136 }, {    7501,  92160 }, {    7254,  93184 },
+-    {    7017,  94208 }, {    6789,  95232 }, {    6570,  96256 }, {    6358,  97280 },
+-    {    6155,  98304 }, {    5959,  99328 }, {    5770, 100352 }, {    5588, 101376 },
+-    {    5412, 102400 }, {    5243, 103424 }, {    5080, 104448 }, {    4923, 105472 },
+-    {    4771, 106496 }, {    4625, 107520 }, {    4484, 108544 }, {    4348, 109568 },
+-    {    4217, 110592 }, {    4090, 111616 }, {    3968, 112640 }, {    3850, 113664 },
+-    {    3736, 114688 }, {    3626, 115712 }, {    3519, 116736 }, {    3417, 117760 },
+-    {    3317, 118784 }, {    3221, 119808 }, {    3129, 120832 }, {    3039, 121856 },
+-    {    2952, 122880 }, {    2868, 123904 }, {    2787, 124928 }, {    2709, 125952 },
+-    {    2633, 126976 }, {    2560, 128000 }, {    2489, 129024 }, {    2420, 130048 }
++    { 4250657, -40000 }, { 3962085, -39000 }, { 3694875, -38000 }, { 3447322, -37000 },
++    { 3217867, -36000 }, { 3005082, -35000 }, { 2807660, -34000 }, { 2624405, -33000 },
++    { 2454218, -32000 }, { 2296094, -31000 }, { 2149108, -30000 }, { 2012414, -29000 },
++    { 1885232, -28000 }, { 1766846, -27000 }, { 1656598, -26000 }, { 1553884, -25000 },
++    { 1458147, -24000 }, { 1368873, -23000 }, { 1285590, -22000 }, { 1207863, -21000 },
++    { 1135290, -20000 }, { 1067501, -19000 }, { 1004155, -18000 }, {  944935, -17000 },
++    {  889550, -16000 }, {  837731, -15000 }, {  789229, -14000 }, {  743813, -13000 },
++    {  701271, -12000 }, {  661405, -11000 }, {  624032, -10000 }, {  588982,  -9000 },
++    {  556100,  -8000 }, {  525239,  -7000 }, {  496264,  -6000 }, {  469050,  -5000 },
++    {  443480,  -4000 }, {  419448,  -3000 }, {  396851,  -2000 }, {  375597,  -1000 },
++    {  355598,      0 }, {  336775,   1000 }, {  319052,   2000 }, {  302359,   3000 },
++    {  286630,   4000 }, {  271806,   5000 }, {  257829,   6000 }, {  244646,   7000 },
++    {  232209,   8000 }, {  220471,   9000 }, {  209390,  10000 }, {  198926,  11000 },
++    {  189040,  12000 }, {  179698,  13000 }, {  170868,  14000 }, {  162519,  15000 },
++    {  154622,  16000 }, {  147150,  17000 }, {  140079,  18000 }, {  133385,  19000 },
++    {  127046,  20000 }, {  121042,  21000 }, {  115352,  22000 }, {  109960,  23000 },
++    {  104848,  24000 }, {  100000,  25000 }, {   95402,  26000 }, {   91038,  27000 },
++    {   86897,  28000 }, {   82965,  29000 }, {   79232,  30000 }, {   75686,  31000 },
++    {   72316,  32000 }, {   69114,  33000 }, {   66070,  34000 }, {   63176,  35000 },
++    {   60423,  36000 }, {   57804,  37000 }, {   55312,  38000 }, {   52940,  39000 },
++    {   50681,  40000 }, {   48531,  41000 }, {   46482,  42000 }, {   44530,  43000 },
++    {   42670,  44000 }, {   40897,  45000 }, {   39207,  46000 }, {   37595,  47000 },
++    {   36057,  48000 }, {   34590,  49000 }, {   33190,  50000 }, {   31853,  51000 },
++    {   30577,  52000 }, {   29358,  53000 }, {   28194,  54000 }, {   27082,  55000 },
++    {   26020,  56000 }, {   25004,  57000 }, {   24033,  58000 }, {   23104,  59000 },
++    {   22216,  60000 }, {   21367,  61000 }, {   20554,  62000 }, {   19776,  63000 },
++    {   19031,  64000 }, {   18318,  65000 }, {   17636,  66000 }, {   16982,  67000 },
++    {   16355,  68000 }, {   15755,  69000 }, {   15180,  70000 }, {   14628,  71000 },
++    {   14099,  72000 }, {   13592,  73000 }, {   13106,  74000 }, {   12640,  75000 },
++    {   12192,  76000 }, {   11762,  77000 }, {   11350,  78000 }, {   10954,  79000 },
++    {   10574,  80000 }, {   10209,  81000 }, {    9858,  82000 }, {    9521,  83000 },
++    {    9197,  84000 }, {    8886,  85000 }, {    8587,  86000 }, {    8299,  87000 },
++    {    8023,  88000 }, {    7757,  89000 }, {    7501,  90000 }, {    7254,  91000 },
++    {    7017,  92000 }, {    6789,  93000 }, {    6570,  94000 }, {    6358,  95000 },
++    {    6155,  96000 }, {    5959,  97000 }, {    5770,  98000 }, {    5588,  99000 },
++    {    5412, 100000 }, {    5243, 101000 }, {    5080, 102000 }, {    4923, 103000 },
++    {    4771, 104000 }, {    4625, 105000 }, {    4484, 106000 }, {    4348, 107000 },
++    {    4217, 108000 }, {    4090, 109000 }, {    3968, 110000 }, {    3850, 111000 },
++    {    3736, 112000 }, {    3626, 113000 }, {    3519, 114000 }, {    3417, 115000 },
++    {    3317, 116000 }, {    3221, 117000 }, {    3129, 118000 }, {    3039, 119000 },
++    {    2952, 120000 }, {    2868, 121000 }, {    2787, 122000 }, {    2709, 123000 },
++    {    2633, 124000 }, {    2560, 125000 }, {    2489, 126000 }, {    2420, 127000 }
+ };
+ 
+ static inline int sheng_adc5_find(const struct br_arbiter *a, struct sheng_adc5_found *f)
+@@ -256,27 +259,32 @@
+     return 0;
+ }
+ 
++static inline int32_t sheng_adc5_res_to_temp_mc(int64_t resistance)
++{
++    const unsigned count = (unsigned)(sizeof(kShengAdcmap7_100k) / sizeof(kShengAdcmap7_100k[0]));
++    unsigned i = 0;
++    while (i < count && (int64_t)kShengAdcmap7_100k[i].r_ohm > resistance) ++i;
++    if (i == 0u) return kShengAdcmap7_100k[0].temp_mc;
++    if (i >= count) return kShengAdcmap7_100k[count - 1u].temp_mc;
++    const int64_t x0 = kShengAdcmap7_100k[i - 1u].r_ohm;
++    const int64_t y0 = kShengAdcmap7_100k[i - 1u].temp_mc;
++    const int64_t x1 = kShengAdcmap7_100k[i].r_ohm;
++    const int64_t y1 = kShengAdcmap7_100k[i].temp_mc;
++    if (x0 <= x1) return (int32_t)y0;
++    /* x0 > resistance >= x1 and y1 > y0 (1000 mC/step), so numerator and denominator are strictly
++     * non-negative across both negative and positive temperatures (exact monotonic nearest rounding). */
++    const int64_t dx = x0 - x1;
++    const int64_t num = (x0 - resistance) * (y1 - y0) + (dx / 2);
++    return (int32_t)(y0 + (num / dx));
++}
++
+ static inline int sheng_adc5_code_to_temp_mc(uint16_t adc_code, int32_t *temp_mc_out)
+ {
+     if (!temp_mc_out) return -22;
+     if (adc_code == SHENG_ADC5_USR_DATA_CHECK || adc_code >= SHENG_ADC5_RATIO_MAX_ADC7) return -22;
+     const int64_t denom = (int64_t)SHENG_ADC5_RATIO_MAX_ADC7 - (int64_t)adc_code;
+     const int64_t resistance = ((int64_t)adc_code * (int64_t)SHENG_ADC5_R_PU_100K) / denom;
+-    const unsigned count = (unsigned)(sizeof(kShengAdcmap7_100k) / sizeof(kShengAdcmap7_100k[0]));
+-    unsigned i = 0;
+-    while (i < count && (int64_t)kShengAdcmap7_100k[i].r_ohm > resistance) ++i;
+-    if (i == 0u) {
+-        *temp_mc_out = kShengAdcmap7_100k[0].temp_mc;
+-    } else if (i >= count) {
+-        *temp_mc_out = kShengAdcmap7_100k[count - 1u].temp_mc;
+-    } else {
+-        const int64_t x0 = kShengAdcmap7_100k[i - 1u].r_ohm;
+-        const int64_t y0 = kShengAdcmap7_100k[i - 1u].temp_mc;
+-        const int64_t x1 = kShengAdcmap7_100k[i].r_ohm;
+-        const int64_t y1 = kShengAdcmap7_100k[i].temp_mc;
+-        *temp_mc_out = (x1 == x0) ? (int32_t)y0
+-                                  : (int32_t)(y0 + ((resistance - x0) * (y1 - y0)) / (x1 - x0));
+-    }
++    *temp_mc_out = sheng_adc5_res_to_temp_mc(resistance);
+     return 0;
+ }
+ 
+--- a/package/LegacyDisplayProbe.cpp
++++ b/package/LegacyDisplayProbe.cpp
+@@ -89,6 +89,8 @@
+ extern "C" volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+ extern "C" volatile int32_t native_thermal_level_state __attribute__((weak_import));
+ extern "C" volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
++extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
++extern "C" volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
+ extern "C" volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+ extern "C" volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
+ extern "C" volatile int32_t armcpu_psci[4] __attribute__((weak_import));
+@@ -820,6 +822,13 @@
+                            &native_cpufreq_gov ? native_cpufreq_gov[7] : 0u,
+                            &native_cpufreq_gov ? native_cpufreq_gov[8] : 0u);
+                 }
++            }
++            if (&native_battery_stats && &native_adsp_stats) {
++                printf("[fuxi-snap-bat t=%us] st=%d pct=%d mv=%d ma=%d temp_c100=%d flags=%d cycles=%d answers=%d timeout_err=%d adsp=%d/%d\n",
++                       sec, native_battery_stats[0], native_battery_stats[1], native_battery_stats[2],
++                       native_battery_stats[3], native_battery_stats[4], native_battery_stats[5],
++                       native_battery_stats[6], native_battery_stats[7], native_battery_stats[8],
++                       native_adsp_stats[0], native_adsp_stats[1]);
+             }
+             if (&sheng_thermal_row) {
+                 char tbuf[192];
+--- a/package/QcomGlink.c
++++ b/package/QcomGlink.c
+@@ -5,11 +5,26 @@
+ #define FULL_RESERVE 8u
+ #define BLOCKED_RESERVE 16u
+ #define GLINK_VERSION_1 1u
++#define LOCAL_IDLE 0u
++#define LOCAL_IN_CALLBACK 1u
++#define LOCAL_RX_DONE_PENDING 2u
+ 
+ static void barrier(void)
+ {
+ #if defined(__aarch64__) && defined(KERNEL)
+     __asm__ volatile("dmb osh" ::: "memory");
++#endif
++}
++static void read_barrier(void)
++{
++#if defined(__aarch64__) && defined(KERNEL)
++    __asm__ volatile("dmb oshld" ::: "memory");
++#endif
++}
++static void write_barrier(void)
++{
++#if defined(__aarch64__) && defined(KERNEL)
++    __asm__ volatile("dmb oshst" ::: "memory");
+ #endif
+ }
+ static uint32_t align8(uint32_t v) {return (v + 7u) & ~7u;}
+@@ -21,13 +36,16 @@
+ {
+     if (!f->data || !f->length) return 0;
+     const uint32_t head = *f->head, tail = *f->tail;
++    read_barrier();
+     if (head >= f->length || tail >= f->length) return 0;
+     return head >= tail ? head - tail : f->length - tail + head;
+ }
+ 
+ uint32_t qcom_glink_tx_avail(const QcomGlinkFifo *f)
+ {
++    if (!f->data || !f->length) return 0;
+     const uint32_t head = *f->head, tail = *f->tail;
++    read_barrier();
+     if (head >= f->length || tail >= f->length) return 0;
+     const uint32_t avail = tail <= head ? f->length - head + tail : tail - head;
+     return avail < FULL_RESERVE + BLOCKED_RESERVE ? 0 : avail - FULL_RESERVE - BLOCKED_RESERVE;
+@@ -49,28 +67,49 @@
+     if (tail >= f->length) tail -= f->length;
+     barrier();
+     *f->tail = tail;
+-}
+-
+-/* Writes header and payload as one message (padded to 8 bytes); the caller checked the room. */
++    write_barrier();
++}
++
++/* Writes header and payload as one message (zero-padded to 8 bytes); the caller checked the aligned room. */
+ static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
+ {
+     QcomGlinkFifo *f = &g->tx;
+     uint32_t head = *f->head;
++    const uint32_t total = header_length + data_length;
++    const uint32_t pad = align8(total) - total;
+     for (uint32_t i = 0; i < header_length; ++i) {f->data[head] = header[i]; if (++head == f->length) head = 0;}
+     for (uint32_t i = 0; i < data_length; ++i) {f->data[head] = data[i]; if (++head == f->length) head = 0;}
+-    head = align8(head);
+-    if (head >= f->length) head -= f->length;
++    for (uint32_t i = 0; i < pad; ++i) {f->data[head] = 0; if (++head == f->length) head = 0;}
+     barrier();
+     *f->head = head;
++    write_barrier();
+     g->tx_messages++;
+     g->kick_pending = 1;
+ }
+ 
+ static int tx(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
+ {
+-    if (align8(header_length + data_length) > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
++    if (header_length > UINT32_MAX - data_length) return QcomGlinkTooBig;
++    const uint32_t total = header_length + data_length;
++    const uint32_t padded = align8(total);
++    if (padded < total || padded > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
+     tx_write(g, header, header_length, data, data_length);
+     return QcomGlinkOk;
++}
++
++static void request_read_notif(QcomGlink *g)
++{
++    if (g->notify_sent || !g->tx.data || !g->tx.length) return;
++    const uint32_t head = *g->tx.head, tail = *g->tx.tail;
++    read_barrier();
++    if (head < g->tx.length && tail < g->tx.length) {
++        uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
++        const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
++        if (raw >= FULL_RESERVE + 8u) {
++            tx_write(g, m, 8, 0, 0);
++            g->notify_sent = 1;
++        }
++    }
+ }
+ 
+ static int command(QcomGlink *g, uint16_t cmd, uint16_t param1, uint32_t param2)
+@@ -158,8 +197,7 @@
+     const uint32_t n = (uint32_t)name_length(c->name) + 1;
+     m[0] = QCOM_GLINK_OPEN; m[1] = 0; m[2] = (uint8_t)c->lcid; m[3] = (uint8_t)(c->lcid >> 8);
+     put32(m + 4, n);
+-    if (align8(8 + n) > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
+-    tx_write(g, m, 8, (const uint8_t *)c->name, n);
++    if (tx(g, m, 8, (const uint8_t *)c->name, n)) return QcomGlinkAgain;
+     c->open_sent = 1;
+     return QcomGlinkOk;
+ }
+@@ -172,15 +210,42 @@
+     put32(m + 8, c->intent_size);
+     put32(m + 12, index + 1);
+     const int rc = tx(g, m, 16, 0, 0);
+-    if (!rc) {c->local[index].advertised = 1; c->local[index].fill = 0;}
++    if (!rc) {c->local[index].advertised = 1; c->local[index].busy = LOCAL_IDLE; c->local[index].fill = 0;}
+     return rc;
++}
++
++static int send_rx_done(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
++{
++    const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
++    const int rc = command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, index + 1u);
++    if (rc != QcomGlinkOk) return rc;
++    c->local[index].busy = LOCAL_IDLE;
++    if (!reuse) c->local[index].advertised = 0;
++    return QcomGlinkOk;
++}
++
++/* Flushes any RX_DONE replies that were deferred when the TX FIFO was full, so no local intent is ever leaked. */
++static int flush_rx_done(QcomGlink *g)
++{
++    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
++        QcomGlinkChannel *c = &g->channel[i];
++        if (!c->used || !c->up) continue;
++        for (unsigned k = 0; k < c->intent_count; ++k) {
++            if (c->local[k].busy != LOCAL_RX_DONE_PENDING) continue;
++            if (send_rx_done(g, c, k)) {
++                request_read_notif(g);
++                return QcomGlinkAgain;
++            }
++        }
++    }
++    return QcomGlinkOk;
+ }
+ 
+ static void reset_channel(QcomGlinkChannel *c)
+ {
+     c->open_acked = c->remote_open = c->up = c->intent_asked = 0;
+     c->open_sent = c->initiator ? 0 : 2;
+-    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = 0, c->local[i].fill = 0;
++    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = 0, c->local[i].busy = LOCAL_IDLE, c->local[i].fill = 0;
+     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
+ }
+ 
+@@ -192,6 +257,7 @@
+         g->version_sent = 1;
+     }
+     if (!g->version_agreed) return;
++    if (flush_rx_done(g)) return;
+     for (unsigned p = 0; p < QCOM_GLINK_MAX_CHANNELS; ++p) {
+         if (!g->pending_open[p].used) continue;
+         for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+@@ -224,21 +290,23 @@
+         }
+         if (c->up)
+             for (unsigned k = 0; k < c->intent_count; ++k)
+-                if (!c->local[k].advertised && !c->local[k].busy && advertise(g, c, k)) return;
++                if (!c->local[k].advertised && c->local[k].busy == LOCAL_IDLE && advertise(g, c, k)) return;
+     }
+ }
+ 
+ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid, uint32_t avail)
+ {
+     uint8_t h[16];
+-    if (avail < 16) return 0;
++    if (avail < 16u) return 0;
+     rx_peek(&g->rx, 0, h, 16);
+     const uint32_t chunk = le32(h + 8), left = le32(h + 12);
+-    if (chunk > g->rx.length || align8(16 + chunk) < chunk) return QcomGlinkCorrupt;
+-    if (avail < 16 + chunk) return 0;  /* not all there yet */
++    if (chunk > g->rx.length || 16u + chunk < chunk) return QcomGlinkCorrupt;
++    const uint32_t total = align8(16u + chunk);
++    if (total < 16u + chunk || total >= g->rx.length) return QcomGlinkCorrupt;
++    if (avail < total) return 0;  /* wait for the full 8-byte aligned frame before advancing tail */
+     QcomGlinkChannel *c = by_rcid(g, rcid);
+     const unsigned index = liid - 1;
+-    if (!c || !liid || index >= c->intent_count || !c->local[index].advertised) {
++    if (!c || !liid || index >= c->intent_count || !c->local[index].advertised || c->local[index].busy != LOCAL_IDLE) {
+         g->dropped++;
+     } else {
+         uint32_t fill = cmd == QCOM_GLINK_TX_DATA ? 0 : c->local[index].fill;
+@@ -249,20 +317,20 @@
+             rx_peek(&g->rx, 16, c->storage + (size_t)index * c->intent_size + fill, chunk);
+             fill += chunk;
+             if (!left) {
+-                c->local[index].busy = 1;
++                c->local[index].busy = LOCAL_IN_CALLBACK;
+                 g->rx_data++;
+                 if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
+-                c->local[index].busy = 0;
+                 fill = 0;
+-                /* The intent is ours again once the remote knows it is done; with reuse it stays advertised. */
+-                const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
+-                if (command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, liid) == QcomGlinkOk && !reuse)
+-                    c->local[index].advertised = 0;
++                /* If the TX FIFO is full right now, keep the intent marked pending so flush_rx_done() retries it. */
++                if (send_rx_done(g, c, index) != QcomGlinkOk) {
++                    c->local[index].busy = LOCAL_RX_DONE_PENDING;
++                    request_read_notif(g);
++                }
+             }
+         }
+         c->local[index].fill = fill;
+     }
+-    rx_advance(&g->rx, align8(16 + chunk));
++    rx_advance(&g->rx, total);
+     return 1;
+ }
+ 
+@@ -312,9 +380,10 @@
+         g->version_agreed = param1 != 0;
+         break;
+     case QCOM_GLINK_OPEN: {
+-        const uint32_t n = param2 & 0xffff;
+-        if (n > g->rx.length || n == 0) return QcomGlinkCorrupt;
+-        if (avail < 8 + n) return 0;
++        const uint32_t n = param2 & 0xffffu;
++        const uint32_t total = align8(8u + n);
++        if (n == 0 || total >= g->rx.length) return QcomGlinkCorrupt;
++        if (avail < total) return 0;
+         char name[QCOM_GLINK_NAME] = {0};
+         rx_peek(&g->rx, 8, (uint8_t *)name, n < QCOM_GLINK_NAME ? n : QCOM_GLINK_NAME - 1);
+         name[QCOM_GLINK_NAME - 1] = 0;
+@@ -348,35 +417,40 @@
+         } else {
+             if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
+             if (c->remote_open) reset_channel(c);
+-            if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
++            if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) {request_read_notif(g); return 0;}
+             c->rcid = param1;
+             c->remote_open = 1;
+         }
+-        rx_advance(&g->rx, align8(8 + n));
++        rx_advance(&g->rx, total);
+         g->rx_messages++;
+         return 1;
+     }
+     case QCOM_GLINK_OPEN_ACK:
+         if ((c = by_lcid(g, param1)) && c->open_sent == 1) c->open_acked = 1;
+         break;
+-    case QCOM_GLINK_CLOSE:
+-        if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) return 0;
++    case QCOM_GLINK_CLOSE: {
++        c = by_rcid(g, param1);
++        const uint32_t need = (c && c->open_sent == 1) ? 16u : 8u;
++        if (qcom_glink_tx_avail(&g->tx) < need) {request_read_notif(g); return 0;}
++        if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) {request_read_notif(g); return 0;}
+         for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+             if (g->pending_open[i].used && g->pending_open[i].rcid == param1) g->pending_open[i].used = 0;
+-        if ((c = by_rcid(g, param1))) {
++        if (c) {
+             const int was = c->up;
+-            if (c->open_sent == 1 && command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return 0;
++            if (c->open_sent == 1) (void)command(g, QCOM_GLINK_CLOSE, c->lcid, 0);
+             reset_channel(c);
+             if (was && c->client.state) c->client.state(c->context, c, 0);
+         }
+         break;
++    }
+     case QCOM_GLINK_CLOSE_ACK:
+         if (param1 < 32) g->pending_closes &= ~(1u << param1);
+         break;
+     case QCOM_GLINK_INTENT: {
+-        if (param2 > (g->rx.length - 8) / 8) return QcomGlinkCorrupt;
+-        const uint32_t bytes = 8 + 8 * param2;
+-        if (avail < bytes) return 0;
++        if (g->rx.length < 8u || param2 > (g->rx.length - 8u) / 8u) return QcomGlinkCorrupt;
++        const uint32_t total = align8(8u + 8u * param2);
++        if (total >= g->rx.length) return QcomGlinkCorrupt;
++        if (avail < total) return 0;
+         c = by_rcid(g, param1);
+         for (uint32_t i = 0; i < param2; ++i) {
+             uint8_t pair[8];
+@@ -397,7 +471,7 @@
+             c->remote[slot].busy = 0;
+         }
+         if (c) c->intent_asked = 0;
+-        rx_advance(&g->rx, align8(bytes));
++        rx_advance(&g->rx, total);
+         g->rx_messages++;
+         return 1;
+     }
+@@ -414,14 +488,18 @@
+     case QCOM_GLINK_RX_INTENT_REQ: {
+         /* Grant it if a buffer of ours that is big enough is not advertised (all are, normally: then refuse). */
+         int granted = 0;
+-        if ((c = by_rcid(g, param1)) && c->up && param2 <= c->intent_size)
++        unsigned grant_idx = QCOM_GLINK_MAX_LOCAL_INTENTS;
++        if ((c = by_rcid(g, param1)) && c->up && param2 <= c->intent_size) {
+             for (unsigned k = 0; k < c->intent_count; ++k)
+-                if (!c->local[k].advertised && !c->local[k].busy) {
+-                    if (advertise(g, c, k)) return 0;
+-                    granted = 1;
++                if (!c->local[k].advertised && c->local[k].busy == LOCAL_IDLE) {
++                    grant_idx = k;
+                     break;
+                 }
+-        if (command(g, QCOM_GLINK_RX_INTENT_REQ_ACK, c ? c->lcid : param1, (uint32_t)granted)) return 0;
++        }
++        const uint32_t need = grant_idx < QCOM_GLINK_MAX_LOCAL_INTENTS ? 24u : 8u;
++        if (qcom_glink_tx_avail(&g->tx) < need) {request_read_notif(g); return 0;}
++        if (grant_idx < QCOM_GLINK_MAX_LOCAL_INTENTS && !advertise(g, c, grant_idx)) granted = 1;
++        if (command(g, QCOM_GLINK_RX_INTENT_REQ_ACK, c ? c->lcid : param1, (uint32_t)granted)) {request_read_notif(g); return 0;}
+         break;
+     }
+     case QCOM_GLINK_RX_INTENT_REQ_ACK:
+@@ -468,7 +546,13 @@
+ {
+     if (!g || !c || (!data && length)) return QcomGlinkArgument;
+     if (g->broken || !c->up) return QcomGlinkNotOpen;
+-    if (align8(16 + length) > g->tx.length / 2) return QcomGlinkTooBig;
++    if (length > g->tx.length / 2u || align8(16u + length) < 16u + length || align8(16u + length) > g->tx.length / 2u)
++        return QcomGlinkTooBig;
++    /* Prioritize pending RX_DONE returns ahead of new outgoing data so the remote never starves on intents. */
++    if (flush_rx_done(g)) {
++        if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
++        return QcomGlinkAgain;
++    }
+     unsigned best = QCOM_GLINK_MAX_REMOTE_INTENTS;
+     for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
+         if (c->remote[k].valid && !c->remote[k].busy && c->remote[k].size >= length &&
+@@ -486,12 +570,7 @@
+     put32(h + 12, 0);
+     if (tx(g, h, 16, (const uint8_t *)data, length)) {
+         /* Ask the remote to ring us once it has read, so the owner retries then. */
+-        const uint32_t head = *g->tx.head, tail = *g->tx.tail;
+-        if (!g->notify_sent && head < g->tx.length && tail < g->tx.length) {
+-            uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
+-            const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
+-            if (raw >= FULL_RESERVE + 8) {tx_write(g, m, 8, 0, 0); g->notify_sent = 1;}
+-        }
++        request_read_notif(g);
+         if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+         return QcomGlinkAgain;
+     }
+--- a/package/ShengBattery.cpp
++++ b/package/ShengBattery.cpp
+@@ -16,6 +16,7 @@
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <IOKit/pwr_mgt/RootDomain.h>
++#include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSBoolean.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -73,7 +74,21 @@
+                    kRefreshChgOffMs = 20000, kXoBattPollMs = 5000, kSlowEvery = 10, kRing = 16, kMessage = 560,
+                    kDefaultUcsiDelayMs = 100;
+ constexpr uint64_t kSpmiCore = 0xc400000, kSpmiObs = 0xc440000, kSpmiChn = 0xc500000, kSpmiCnfg = 0xc42d000;
+-void adc5DelayUs(void *, uint32_t us) { IODelay(us); }
++struct Adc5DelayCtx { uint32_t waitedUs, sleepAccumUs; };
++void adc5DelayUs(void *ctx, uint32_t us) {
++    Adc5DelayCtx *d = static_cast<Adc5DelayCtx *>(ctx);
++    if (!d || d->waitedUs < 1000u) {
++        IODelay(us);
++        if (d) d->waitedUs += us;
++        return;
++    }
++    d->waitedUs += us;
++    d->sleepAccumUs += us;
++    if (d->sleepAccumUs >= 1000u) {
++        d->sleepAccumUs -= 1000u;
++        IOSleep(1);
++    }
++}
+ uint64_t chargeNowMs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000; }
+ void chargeRandom(void *bytes, uint32_t count) { read_random(bytes, count); }
+ void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
+@@ -98,7 +113,7 @@
+     uint32_t ringHead = 0, ringCount = 0;
+     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
+     bool wasUp = false, published = false;
+-    int lastExternal = -1;
++    int lastExternal = -1, rootAcSent = -1;
+     uint32_t refreshes = 0;
+     ShengBattmgr bm;
+     ShengAcDebounce acDebounce;
+@@ -416,7 +431,8 @@
+             ensureAdc5();
+             if (snap.temperature_valid) in.battery_mc = (int32_t)snap.temperature * 10;
+             if (adc5Dev.ready) {
+-                sheng_adc5_read_board_therms(&adc5Dev, &adc5DelayUs, nullptr, &lastBoardTherms);
++                Adc5DelayCtx adcWait = {};
++                sheng_adc5_read_board_therms(&adc5Dev, &adc5DelayUs, &adcWait, &lastBoardTherms);
+                 adc5FaultTotal += lastBoardTherms.faults;
+                 if ((lastBoardTherms.valid_mask & SHENG_ADC5_MASK_VIRTUAL) == SHENG_ADC5_MASK_VIRTUAL) {
+                     in.quiet_mc = lastBoardTherms.quiet_mc;
+@@ -657,7 +673,7 @@
+             (!s.wireless && ucsiExplicitlyDisconnected()) ? 1 : 0, chargeNowMs(), &debouncedExternal);
+         const bool acPendingDrop = debounceState == BmAcDebouncePending;
+         if (acPendingDrop) {
+-            if (!acDebounceArmed && acDebounceTimer) {
++            if (!acDebounceArmed && acDebounceTimer && !systemSleeping) {
+                 acDebounceArmed = true;
+                 acDebounceTimer->setTimeoutMS(SHENG_AC_DEBOUNCE_STEP_MS);
+             }
+@@ -667,11 +683,8 @@
+             acDebounceArmed = false;
+             acDebounceTimer->cancelTimeout();
+         }
+-        setBatteryInstalled(s.present);
++        if (s.voltage_mv > 0 && bootVoltageMv <= 0) bootVoltageMv = s.voltage_mv;
+         if (s.external_known) {
+-            setExternalConnected(s.external);
+-            if (!acPendingDrop) setExternalChargeCapable(s.external && !s.charge_inhibited);
+-            flag("AppleRawExternalConnected", s.external);
+             __atomic_store_n(&sheng_battery_ac_connected, s.external ? 1 : 0, __ATOMIC_RELEASE);
+             if (sheng_power_policy_set_ac) {
+                 sheng_power_policy_set_ac(s.external ? 1 : 0);
+@@ -682,105 +695,6 @@
+                     __atomic_fetch_and(&sheng_pm_settings_mask, ~(uint32_t)SHENG_PM_BIT_AC_CONNECTED, __ATOMIC_RELEASE);
+             }
+         }
+-        if (s.external_known && !acPendingDrop) {
+-            const bool isCharging = s.status_known ? s.charging : (s.external && s.percent < 100);
+-            setIsCharging(isCharging);
+-            if (s.status_known) flag("FullyCharged", s.fully_charged);
+-        }
+-        setAtWarnLevel(s.warn);
+-        setAtCriticalLevel(s.critical);
+-        setCurrentCapacity((unsigned)s.percent);
+-        setMaxCapacity(100);
+-        setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
+-        setAmperage(s.current_ma);
+-        if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u))) setCycleCount((unsigned)s.cycles);
+-        const int tte = s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff;
+-        const int ttf = s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff;
+-        if (!acPendingDrop) {
+-            setTimeRemaining(s.charging ? ttf : tte);
+-            setAdapterInfo(s.external ? (s.adapter_watts > 0 ? s.adapter_watts : 1) : 0);
+-        }
+-        text(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
+-        number("PermanentFailureStatus", 0);
+-        number("InstantAmperage", s.current_ma);
+-        if (s.voltage_mv > 0) {
+-            if (bootVoltageMv <= 0) bootVoltageMv = s.voltage_mv;
+-            number("AppleRawBatteryVoltage", s.voltage_mv);
+-            number("BootVoltage", bootVoltageMv);
+-        }
+-        number("AvgTimeToEmpty", tte);
+-        number("AvgTimeToFull", ttf);
+-        number("BestAdapterIndex", s.external ? 0 : -1);
+-        clock_sec_t wallSecs = 0;
+-        clock_nsec_t wallNsecs = 0;
+-        clock_get_calendar_nanotime(&wallSecs, &wallNsecs);
+-        if (wallSecs > 0) number("UpdateTime", (int64_t)wallSecs, 64);
+-        if (s.temperature_valid) {
+-            number("Temperature", s.temperature);
+-            number("VirtualTemperature", s.temperature);
+-        }
+-        if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
+-        if (s.full_mah > 0) { number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah); }
+-        if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
+-        const int maxCapPct = s.max_capacity_percent > 0
+-                              ? s.max_capacity_percent
+-                              : sheng_battmgr_max_capacity_percent(s.full_mah, s.design_mah);
+-        if (maxCapPct > 0) number("MaximumCapacityPercent", maxCapPct);
+-        if (serialBuf[0]) text("Serial", serialBuf);
+-        if (OSDictionary *batteryData = OSDictionary::withCapacity(12)) {
+-            if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u))) dictNumber(batteryData, "CycleCount", s.cycles);
+-            if (s.design_mah > 0) dictNumber(batteryData, "DesignCapacity", s.design_mah);
+-            if (s.full_mah > 0) {
+-                dictNumber(batteryData, "FullChargeCapacity", s.full_mah);
+-                dictNumber(batteryData, "MaxCapacity", s.full_mah);
+-                dictNumber(batteryData, "NominalChargeCapacity", s.full_mah);
+-            }
+-            if (maxCapPct > 0) dictNumber(batteryData, "MaximumCapacityPercent", maxCapPct);
+-            dictNumber(batteryData, "PermanentFailureStatus", 0);
+-            dictNumber(batteryData, "StateOfCharge", s.percent);
+-            if (s.voltage_mv > 0) dictNumber(batteryData, "Voltage", s.voltage_mv);
+-            dictNumber(batteryData, "Flags", s.charging ? 0 : 0x0080);
+-            if (serialBuf[0]) {
+-                OSString *ser = OSString::withCString(serialBuf);
+-                if (ser) { batteryData->setObject("Serial", ser); ser->release(); }
+-            }
+-            const OSSymbol *bdKey = OSSymbol::withCString("BatteryData");
+-            if (bdKey) setPSProperty(bdKey, batteryData);
+-            OSSafeReleaseNULL(bdKey);
+-            batteryData->release();
+-        }
+-        const int adapterNomMv = sheng_battmgr_adapter_nominal_mv(s.adapter_mv);
+-        if (!acPendingDrop) {
+-            static const char kChargerData[] SHENG_BAT_DC = "ChargerData";
+-            static const char kIsCharging[] SHENG_BAT_DC = "IsCharging";
+-            static const char kNotChargingReason[] SHENG_BAT_DC = "NotChargingReason";
+-            static const char kSlowChargingReason[] SHENG_BAT_DC = "SlowChargingReason";
+-            if (OSDictionary *cdata = OSDictionary::withCapacity(4)) {
+-                const uint32_t notChargingReason = (!s.external || s.charging) ? 0u : (s.charge_inhibited ? 0x400000u : 0x1u);
+-                dictNumber(cdata, kIsCharging, s.charging ? 1u : 0u);
+-                dictNumber(cdata, kNotChargingReason, notChargingReason);
+-                dictNumber(cdata, kSlowChargingReason, 0u);
+-                const OSSymbol *key = OSSymbol::withCString(kChargerData);
+-                if (key) setPSProperty(key, cdata);
+-                OSSafeReleaseNULL(key);
+-                cdata->release();
+-            }
+-            if (OSDictionary *adapter = OSDictionary::withCapacity(7)) {
+-                dictNumber(adapter, kIOPMPSAdapterDetailsFamilyKey, s.adapter_family);
+-                if (s.external) {
+-                    dictNumber(adapter, kIOPMPSAdapterDetailsWattsKey, s.adapter_watts);
+-                    dictNumber(adapter, kIOPMPSAdapterDetailsVoltage, adapterNomMv);
+-                    dictNumber(adapter, kIOPMPSAdapterDetailsAmperageKey, s.adapter_ma);
+-                    dictNumber(adapter, "AdapterPowerTier", sheng_battmgr_adapter_power_tier(s.adapter_watts));
+-                    OSString *desc = OSString::withCString(sheng_battmgr_adapter_description(s.adapter_family));
+-                    if (desc) { adapter->setObject("Description", desc); desc->release(); }
+-                }
+-                const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
+-                if (key) setPSProperty(key, adapter);
+-                OSSafeReleaseNULL(key);
+-                adapter->release();
+-            }
+-        }
+         native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
+         native_battery_stats[4] = s.temperature;
+         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 |
+@@ -789,6 +703,22 @@
+         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
+         recordRaw();
+         const int change = sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
++        if (s.external_known) {
++            const bool ext = s.external != 0;
++            IOPMrootDomain *root = IOService::getPMRootDomain();
++            if (sheng_battmgr_root_ac_sync(&rootAcSent, s.external_known, s.external, root != nullptr)) {
++                root->receivePowerNotification(
++                    ext ? (kIOPMSetACAdaptorConnected | kIOPMSetValue) : kIOPMSetACAdaptorConnected);
++            }
++            if ((change == BmPowerConnected || change == BmPowerDisconnected) && !systemSleeping && root) {
++                const bool panelOff = (&native_legacy_panel_off &&
++                                       __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
++                const bool wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC);
++                if (sheng_battmgr_should_request_user_active(change, wakeOnAc ? 1 : 0, panelOff ? 1 : 0)) {
++                    root->requestUserActive(this, ext ? "fuxi ac connected" : "fuxi ac disconnected");
++                }
++            }
++        }
+         if (chargeThermalEnabled && s.external_known) {
+             const bool ext = s.external != 0;
+             const bool runPid = ext && !(s.status_known && s.fully_charged && !s.charging);
+@@ -800,17 +730,10 @@
+                 lastCtMs = 0;
+             }
+             updateChargeThermalTimer(runPid);
+-            if (change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
++            if (change != BmPowerSame && refresh && !systemSleeping) refresh->setTimeoutMS(refreshIntervalMs());
+         }
+         if (!published && !s.charge_known) return;
+-        if (!published) {
+-            published = true;
+-            registerService();
+-            native_battery_stats[0] = 4;
+-            printf("[fuxi-battery] published AppleSmartBattery: pct=%d%% mv=%d ma=%d ext=%d(usb=%d wls=%d) chg=%d full=%d cap=%d/%d(%d%%) cyc=%d temp=%d(%d)\n",
+-                   s.percent, s.voltage_mv, s.current_ma, s.external, s.usb_online, s.wireless, s.charging, s.fully_charged,
+-                   s.full_mah, s.design_mah, maxCapPct, s.cycles, s.temperature, s.temperature_valid);
+-        }
++        const int adapterNomMv = sheng_battmgr_adapter_nominal_mv(s.adapter_mv);
+         const bool isCharging = s.status_known ? s.charging : (s.external && s.percent < 100);
+         const ShengBatteryStatusKey statusKey = {
+             s.percent,
+@@ -828,14 +751,150 @@
+             acPendingDrop ? 1 : 0,
+         };
+         const uint64_t nowMs = chargeNowMs();
+-        if (sheng_battmgr_should_notify_status(&lastStatusKey, &statusKey,
+-                                               hasLastStatusKey ? 1 : 0,
+-                                               nowMs, lastNotifyMs, SHENG_BATTMGR_STATUS_HEARTBEAT_MS)) {
+-            lastStatusKey = statusKey;
+-            hasLastStatusKey = true;
+-            lastNotifyMs = nowMs;
+-            updateStatus();
+-        }
++        const bool firstPublish = !published;
++        if (!firstPublish && !sheng_battmgr_should_notify_status(&lastStatusKey, &statusKey,
++                                                                 hasLastStatusKey ? 1 : 0,
++                                                                 nowMs, lastNotifyMs, SHENG_BATTMGR_STATUS_HEARTBEAT_MS)) {
++            return;
++        }
++        setBatteryInstalled(s.present);
++        if (s.external_known) {
++            setExternalConnected(s.external);
++            if (!acPendingDrop) setExternalChargeCapable(s.external && !s.charge_inhibited);
++            flag("AppleRawExternalConnected", s.external);
++        }
++        if (s.external_known && !acPendingDrop) {
++            setIsCharging(isCharging);
++            if (s.status_known) flag("FullyCharged", s.fully_charged);
++        }
++        setAtWarnLevel(s.warn);
++        setAtCriticalLevel(s.critical);
++        setCurrentCapacity((unsigned)s.percent);
++        setMaxCapacity(100);
++        setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
++        setAmperage(s.current_ma);
++        if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u))) setCycleCount((unsigned)s.cycles);
++        const int tte = s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff;
++        const int ttf = s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff;
++        if (!acPendingDrop) {
++            setTimeRemaining(s.current_ma == 0 ? 0 : (s.charging ? ttf : tte));
++            setAdapterInfo(s.external ? (s.adapter_watts > 0 ? s.adapter_watts : 1) : 0);
++        }
++        text(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
++        number("PermanentFailureStatus", 0);
++        number("InstantAmperage", s.current_ma);
++        if (s.voltage_mv > 0) {
++            number("AppleRawBatteryVoltage", s.voltage_mv);
++            number("BootVoltage", bootVoltageMv);
++        }
++        number("AvgTimeToEmpty", tte, 16);
++        number("AvgTimeToFull", ttf, 16);
++        number("BestAdapterIndex", 0);
++        clock_sec_t wallSecs = 0;
++        clock_nsec_t wallNsecs = 0;
++        clock_get_calendar_nanotime(&wallSecs, &wallNsecs);
++        if (wallSecs > 0) number("UpdateTime", (int64_t)(uint32_t)wallSecs, 32);
++        if (s.temperature_valid) {
++            number("Temperature", s.temperature);
++            number("VirtualTemperature", s.temperature);
++        }
++        if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
++        if (s.full_mah > 0) { number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah); }
++        if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
++        const int maxCapPct = s.max_capacity_percent > 0
++                              ? s.max_capacity_percent
++                              : sheng_battmgr_max_capacity_percent(s.full_mah, s.design_mah);
++        if (maxCapPct > 0) number("MaximumCapacityPercent", maxCapPct);
++        if (serialBuf[0]) text("Serial", serialBuf);
++        if (OSDictionary *batteryData = OSDictionary::withCapacity(14)) {
++            if (s.cycles > 0 || (s.cycles == 0 && ((bm.valid >> BmCycles) & 1u))) dictNumber(batteryData, "CycleCount", s.cycles);
++            if (s.design_mah > 0) dictNumber(batteryData, "DesignCapacity", s.design_mah);
++            if (s.full_mah > 0) {
++                dictNumber(batteryData, "FullChargeCapacity", s.full_mah);
++                dictNumber(batteryData, "MaxCapacity", s.full_mah);
++                dictNumber(batteryData, "NominalChargeCapacity", s.full_mah);
++            }
++            if (maxCapPct > 0) dictNumber(batteryData, "MaximumCapacityPercent", maxCapPct);
++            dictNumber(batteryData, "PermanentFailureStatus", 0);
++            dictNumber(batteryData, "StateOfCharge", s.percent);
++            if (s.voltage_mv > 0) dictNumber(batteryData, "Voltage", s.voltage_mv);
++            if (s.temperature_valid) {
++                dictNumber(batteryData, "Temperature", s.temperature);
++                dictNumber(batteryData, "VirtualTemperature", s.temperature);
++            }
++            dictNumber(batteryData, "Flags", s.charging ? 0 : 0x0080);
++            if (serialBuf[0]) {
++                OSString *ser = OSString::withCString(serialBuf);
++                if (ser) { batteryData->setObject("Serial", ser); ser->release(); }
++            }
++            const OSSymbol *bdKey = OSSymbol::withCString("BatteryData");
++            if (bdKey) setPSProperty(bdKey, batteryData);
++            OSSafeReleaseNULL(bdKey);
++            batteryData->release();
++        }
++        if (!acPendingDrop) {
++            static const char kChargerData[] SHENG_BAT_DC = "ChargerData";
++            static const char kIsCharging[] SHENG_BAT_DC = "IsCharging";
++            static const char kNotChargingReason[] SHENG_BAT_DC = "NotChargingReason";
++            static const char kSlowChargingReason[] SHENG_BAT_DC = "SlowChargingReason";
++            static const char kChargingCurrent[] SHENG_BAT_DC = "ChargingCurrent";
++            static const char kChargingVoltage[] SHENG_BAT_DC = "ChargingVoltage";
++            if (OSDictionary *cdata = OSDictionary::withCapacity(6)) {
++                const uint32_t notChargingReason = (!s.external || s.charging) ? 0u : (s.charge_inhibited ? 0x400000u : 0x1u);
++                const uint32_t slowChargingReason = sheng_battmgr_slow_charging_reason(
++                    s.external, s.charging, s.wireless, s.adapter_family, s.adapter_watts, s.adapter_ma,
++                    (chargeThermalEnabled && chargeThermal.active) ? (uint32_t)chargeThermal.applied_level : 0u,
++                    (chargeThermalEnabled && chargeThermal.active) ? (uint32_t)chargeThermal.jeita_tier : 0u,
++                    (chargeThermalEnabled && chargeThermal.active) ? (int)chargeThermal.usb_hot : 0,
++                    (chargeThermalEnabled && chargeThermal.active) ? (int)chargeThermal.wls_hot : 0);
++                dictNumber(cdata, kIsCharging, s.charging ? 1u : 0u);
++                dictNumber(cdata, kNotChargingReason, notChargingReason);
++                dictNumber(cdata, kSlowChargingReason, slowChargingReason);
++                dictNumber(cdata, kChargingCurrent, (s.charging && s.current_ma > 0) ? s.current_ma : 0);
++                dictNumber(cdata, kChargingVoltage, (s.charging && s.voltage_mv > 0) ? s.voltage_mv : 0);
++                const OSSymbol *key = OSSymbol::withCString(kChargerData);
++                if (key) setPSProperty(key, cdata);
++                OSSafeReleaseNULL(key);
++                cdata->release();
++            }
++            if (OSDictionary *adapter = OSDictionary::withCapacity(8)) {
++                const uint64_t family64 = (uint64_t)(int64_t)(int32_t)s.adapter_family;
++                const bool isWireless = s.external && (s.wireless || sheng_battmgr_family_is_wireless(s.adapter_family));
++                dictNumber(adapter, kIOPMPSAdapterDetailsFamilyKey, (int64_t)family64, 64);
++                adapter->setObject("IsWireless", isWireless ? kOSBooleanTrue : kOSBooleanFalse);
++                if (s.external) {
++                    dictNumber(adapter, kIOPMPSAdapterDetailsWattsKey, s.adapter_watts);
++                    dictNumber(adapter, kIOPMPSAdapterDetailsVoltage, adapterNomMv);
++                    dictNumber(adapter, kIOPMPSAdapterDetailsAmperageKey, s.adapter_ma);
++                    dictNumber(adapter, "AdapterPowerTier", sheng_battmgr_adapter_power_tier(s.adapter_watts));
++                    OSString *desc = OSString::withCString(sheng_battmgr_adapter_description(s.adapter_family));
++                    if (desc) { adapter->setObject("Description", desc); desc->release(); }
++                }
++                const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
++                if (key) setPSProperty(key, adapter);
++                OSSafeReleaseNULL(key);
++                if (OSArray *rawAdapters = OSArray::withCapacity(1)) {
++                    if (s.external) rawAdapters->setObject(adapter);
++                    const OSSymbol *rawKey = OSSymbol::withCString("AppleRawAdapterDetails");
++                    if (rawKey) setPSProperty(rawKey, rawAdapters);
++                    OSSafeReleaseNULL(rawKey);
++                    rawAdapters->release();
++                }
++                adapter->release();
++            }
++        }
++        if (firstPublish) {
++            published = true;
++            registerService();
++            native_battery_stats[0] = 4;
++            printf("[fuxi-battery] published AppleSmartBattery: pct=%d%% mv=%d ma=%d ext=%d(usb=%d wls=%d) chg=%d full=%d cap=%d/%d(%d%%) cyc=%d temp=%d(%d)\n",
++                   s.percent, s.voltage_mv, s.current_ma, s.external, s.usb_online, s.wireless, s.charging, s.fully_charged,
++                   s.full_mah, s.design_mah, maxCapPct, s.cycles, s.temperature, s.temperature_valid);
++        }
++        lastStatusKey = statusKey;
++        hasLastStatusKey = true;
++        lastNotifyMs = nowMs;
++        updateStatus();
+     }
+ 
+     void counters() {
+@@ -1065,7 +1124,7 @@
+         sheng_battmgr_init(&bm);
+         sheng_battmgr_ac_debounce_init(&acDebounce);
+         sheng_ct_init(&chargeThermal);
+-        uint32_t authentication = 1;
++        uint32_t authentication = 0;
+         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
+         chargeAuthEnabled = authentication != 0;
+         static const char kArgThermalBypass[] SHENG_BAT_DC = "battery-thermal-bypass";
+--- a/package/ShengBattmgr.c
++++ b/package/ShengBattmgr.c
+@@ -287,13 +287,56 @@
+ 
+ static void check_limit(ShengBattmgr *b)
+ {
++    if (!((b->valid >> BmUsbOnline) & 1u)) return;
++    if (b->value[BmUsbOnline] == 0) {
++        b->limit_port = -1;
++        b->limit_tries = 0;
++        b->sdp_confirm = 0;
++        b->limit_written_ua = 0;
++        return;
++    }
+     const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
+-    if (adap == 6 || adap == 7 || adap == 8) return;
+     const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
++    const int vbus_uv = (b->valid >> BmUsbVoltage) & 1u ? b->value[BmUsbVoltage] : 0;
++    const int is_pd = (adap >= 6 && adap <= 8) || (real_type >= 6 && real_type <= 8);
++    const int is_high_v = vbus_uv >= 6000000;
+     const int port = real_type > 0 ? real_type : (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0));
+-    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
++
++    /* If we previously applied a low SDP ICL cap (< 1.5 A) during this attach and the port has
++     * since upgraded to PD/PPS, DCP, or >6V while ADSP's ICL is still stuck at our cap, lift it
++     * back to the charger's advertised ceiling so charging never stalls at 500 mA until replug. */
++    if (b->limit_written_ua > 0u && b->limit_written_ua < 1500000u && (is_pd || is_high_v || port == 2)) {
++        b->sdp_confirm = 0;
++        const int target_port = is_pd ? (real_type >= 6 && real_type <= 8 ? real_type : adap) : (port > 0 ? port : 6);
++        if (target_port != b->limit_port) {b->limit_port = target_port; b->limit_tries = 0;}
++        if ((b->valid >> BmUsbLimit) & 1u) {
++            if (b->value[BmUsbLimit] > (int32_t)b->limit_written_ua + 100000) {
++                b->limit_written_ua = 0;
++            } else if (b->limit_tries < 3u) {
++                uint32_t restore = (is_pd || is_high_v) ? 3000000u : 2000000u;
++                if (((b->valid >> BmUsbMax) & 1u) && b->value[BmUsbMax] >= 1500000) {
++                    restore = (uint32_t)b->value[BmUsbMax];
++                    if (restore > 3000000u) restore = 3000000u;
++                }
++                b->limit_due = restore;
++            }
++        }
++        return;
++    }
++
++    if (is_pd || is_high_v) {
++        b->sdp_confirm = 0;
++        return;
++    }
++    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0; b->sdp_confirm = 0;}
+     const uint32_t want = wanted_limit(b, port);
+     if (!want || b->limit_tries >= 3) return;
++    /* Debounce SDP (port == 1) across 2 consecutive stable cycles so a brief BC1.2 SDP transient
++     * during charger attach / PD negotiation never stamps a 500 mA ICL cap on a wall charger. */
++    if (port == 1 && b->sdp_confirm < 2u) {
++        b->sdp_confirm++;
++        return;
++    }
+     if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;
+     b->limit_due = want;
+ }
+@@ -568,7 +611,10 @@
+     if (opcode == SHENG_BATTMGR_OP_USB_SET) {
+         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
+         b->limit_result = (int32_t)le32(data + 20);
+-        if (!b->limit_result) b->limit_sets++;
++        if (!b->limit_result) {
++            b->limit_sets++;
++            b->limit_written_ua = b->limit_in_flight;
++        }
+         b->limit_in_flight = 0;
+         sheng_battmgr_refresh(b, 0);
+         return BmAnswer;
+@@ -609,10 +655,17 @@
+     return pct < 1 ? 1 : pct > 100 ? 100 : pct;
+ }
+ 
++int sheng_battmgr_family_is_wireless(uint32_t adapter_family)
++{
++    /* Stock V57AP AppleSmartBattery wireless family table: 0xe0024001..0xe0024008 excluding 0xe0024005. */
++    const uint32_t off = adapter_family - 0xe0024001u;
++    return off <= 7u && adapter_family != 0xe0024005u;
++}
++
+ const char *sheng_battmgr_adapter_description(uint32_t adapter_family)
+ {
++    if (sheng_battmgr_family_is_wireless(adapter_family)) return "wireless charger";
+     switch (adapter_family) {
+-    case 0xe000400bu: return "wireless charger";
+     case 0xe000400au: return "pd charger";
+     case 0xe0004004u:
+     case 0xe0004009u: return "usb charger";
+@@ -689,8 +742,9 @@
+         s->adapter_watts = HAS(BmPowerMax) && V(BmPowerMax) > 0 && (verified_pd || measured_watts <= 0)
+             ? V(BmPowerMax) : measured_watts;
+     } else if (wls_online) {
+-        /* 50W Qi wireless (IDT P9418): clamp negative ADSP offline sentinel (-1000) to 0. */
+-        s->adapter_family = 0xe000400bu;
++        /* 50W Qi wireless (IDT P9418): stock V57AP Qi/Inductive wireless family (0xe0024001),
++         * clamping negative ADSP offline sentinel (-1000) to 0. */
++        s->adapter_family = SHENG_BATTMGR_FAMILY_WIRELESS;
+         s->adapter_mv = HAS(BmWlsVoltage) && V(BmWlsVoltage) > 0 ? V(BmWlsVoltage) / 1000 : 0;
+         const int32_t raw_wls_ua = HAS(BmWlsMax) && V(BmWlsMax) > 0 ? V(BmWlsMax)
+                                  : (HAS(BmWlsCurrent) && V(BmWlsCurrent) > 0 ? V(BmWlsCurrent) : 0);
+@@ -856,3 +910,131 @@
+     }
+     return 0;
+ }
++
++uint32_t sheng_battmgr_slow_charging_reason(int external, int charging, int wireless,
++                                            uint32_t adapter_family, int adapter_watts, int adapter_ma,
++                                            uint32_t thermal_level, uint32_t jeita_tier,
++                                            int usb_hot, int wls_hot)
++{
++    if (!external || !charging) return 0u;
++    uint32_t reason = 0u;
++    if (!wireless && (adapter_family == 0xe0004000u ||
++                      (adapter_watts > 0 && adapter_watts <= 5) ||
++                      (adapter_ma > 0 && adapter_ma <= 500))) {
++        reason |= 0x1u; /* 500 mA USB SDP / low-power adapter */
++    }
++    if (thermal_level > 0u || jeita_tier > 0u || usb_hot || wls_hot) {
++        reason |= 0x2u; /* thermally limited */
++    }
++    return reason;
++}
++
++static void hr_reset_counters(ShengHardResetGuard *g)
++{
++    g->resets = 0u;
++    g->last_state = 0u;
++    g->blocked = 0u;
++    g->drop_counted = 0u;
++    g->last_mipps_ms = 0u;
++}
++
++static int hr_in_mipps_window(const ShengHardResetGuard *g, int in_mipps_exchange, uint64_t ts)
++{
++    return in_mipps_exchange ||
++           (g->last_mipps_ms != 0u && ts >= g->last_mipps_ms &&
++            ts - g->last_mipps_ms <= SHENG_HARD_RESET_MIPPS_WINDOW_MS);
++}
++
++static int hr_count_reset(ShengHardResetGuard *g, uint8_t auth_state)
++{
++    if (g->drop_counted) return 0;
++    g->drop_counted = 1u;
++    g->last_state = auth_state;
++    if (g->resets < 255u) g->resets++;
++    if (g->resets >= SHENG_HARD_RESET_TRIP_COUNT && !g->blocked) {
++        g->blocked = 1u;
++        return 1;
++    }
++    return 0;
++}
++
++void sheng_battmgr_hr_guard_init(ShengHardResetGuard *g)
++{
++    if (!g) return;
++    for (unsigned i = 0; i < sizeof *g; ++i) ((uint8_t *)g)[i] = 0;
++}
++
++void sheng_battmgr_hr_guard_note_mipps(ShengHardResetGuard *g, uint64_t now_ms)
++{
++    if (!g) return;
++    g->last_mipps_ms = now_ms ? now_ms : 1u;
++    if (g->ucsi_down_since_ms == 0u) g->drop_counted = 0u;
++}
++
++int sheng_battmgr_hr_guard_ucsi(ShengHardResetGuard *g, int ucsi_connected, uint32_t generation,
++                                int cable_known, uint32_t prev_generation,
++                                int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms)
++{
++    if (!g) return 0;
++    const uint8_t conn = ucsi_connected ? 1u : 0u;
++    const uint64_t ts = now_ms ? now_ms : 1u;
++    int tripped = 0;
++    if (!conn) {
++        if (g->ucsi_down_since_ms == 0u) {
++            g->ucsi_down_since_ms = ts;
++            if (cable_known && g->ucsi_seen && g->last_ucsi_connected &&
++                hr_in_mipps_window(g, in_mipps_exchange, ts)) {
++                tripped = hr_count_reset(g, auth_state);
++            }
++        } else if (ts >= g->ucsi_down_since_ms &&
++                   ts - g->ucsi_down_since_ms >= SHENG_HARD_RESET_UNPLUG_MS) {
++            hr_reset_counters(g);
++        }
++    } else {
++        if (g->ucsi_down_since_ms != 0u) {
++            if (ts >= g->ucsi_down_since_ms &&
++                ts - g->ucsi_down_since_ms >= SHENG_HARD_RESET_UNPLUG_MS) {
++                hr_reset_counters(g);
++            }
++            g->ucsi_down_since_ms = 0u;
++            g->drop_counted = 0u;
++        } else if (cable_known && generation != prev_generation) {
++            if (hr_in_mipps_window(g, in_mipps_exchange, ts)) {
++                tripped = hr_count_reset(g, auth_state);
++            }
++        }
++    }
++    g->last_ucsi_connected = conn;
++    g->ucsi_seen = 1u;
++    return tripped;
++}
++
++int sheng_battmgr_hr_guard_usb_drop(ShengHardResetGuard *g, int ucsi_connected, int vbus_collapsed,
++                                    int cable_known, int usb_already_disconnected,
++                                    int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms)
++{
++    if (!g) return 0;
++    const uint8_t conn = ucsi_connected ? 1u : 0u;
++    const uint64_t ts = now_ms ? now_ms : 1u;
++    if (!conn) {
++        if (g->ucsi_down_since_ms == 0u) {
++            g->ucsi_down_since_ms = ts;
++        } else if (ts >= g->ucsi_down_since_ms &&
++                   ts - g->ucsi_down_since_ms >= SHENG_HARD_RESET_UNPLUG_MS) {
++            hr_reset_counters(g);
++            g->last_ucsi_connected = 0u;
++            g->ucsi_seen = 1u;
++            return 0;
++        }
++    }
++    if (!usb_already_disconnected && vbus_collapsed && cable_known &&
++        hr_in_mipps_window(g, in_mipps_exchange, ts)) {
++        return hr_count_reset(g, auth_state);
++    }
++    return 0;
++}
++
++void sheng_battmgr_hr_guard_usb_online(ShengHardResetGuard *g)
++{
++    if (g) g->drop_counted = 0u;
++}
+--- a/package/ShengBattmgr.h
++++ b/package/ShengBattmgr.h
+@@ -44,6 +44,10 @@
+ #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
+ #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
+ #define SHENG_BATTMGR_STATUS_HEARTBEAT_MS 30000u
++#define SHENG_BATTMGR_FAMILY_WIRELESS 0xe0024001u
++#define SHENG_HARD_RESET_UNPLUG_MS 1500u
++#define SHENG_HARD_RESET_MIPPS_WINDOW_MS 6000u
++#define SHENG_HARD_RESET_TRIP_COUNT 2u
+ 
+ enum {
+     BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge,
+@@ -66,8 +70,9 @@
+     int last_timeout;
+     uint32_t sdp_limit_ua;
+     int32_t limit_port;
+-    uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
++    uint32_t limit_due, limit_in_flight, limit_tries, limit_sets, limit_written_ua;
+     int32_t limit_result;
++    uint8_t sdp_confirm;
+     uint8_t charge_limit_pct;
+     uint8_t charge_suspended_by_us;
+     uint8_t charge_limit_faulted;
+@@ -134,6 +139,17 @@
+     int ac_pending_drop;
+ } ShengBatteryStatusKey;
+ 
++typedef struct {
++    uint8_t resets;
++    uint8_t last_state;
++    uint8_t blocked;
++    uint8_t drop_counted;
++    uint8_t last_ucsi_connected;
++    uint8_t ucsi_seen;
++    uint64_t last_mipps_ms;
++    uint64_t ucsi_down_since_ms;
++} ShengHardResetGuard;
++
+ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
+ enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
+ 
+@@ -152,9 +168,14 @@
+ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
+ 
+ int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah);
++int sheng_battmgr_family_is_wireless(uint32_t adapter_family);
+ const char *sheng_battmgr_adapter_description(uint32_t adapter_family);
+ uint32_t sheng_battmgr_adapter_power_tier(int adapter_watts);
+ int sheng_battmgr_adapter_nominal_mv(int raw_mv);
++uint32_t sheng_battmgr_slow_charging_reason(int external, int charging, int wireless,
++                                            uint32_t adapter_family, int adapter_watts, int adapter_ma,
++                                            uint32_t thermal_level, uint32_t jeita_tier,
++                                            int usb_hot, int wls_hot);
+ int sheng_battmgr_should_notify_status(const ShengBatteryStatusKey *prev,
+                                        const ShengBatteryStatusKey *cur,
+                                        int has_prev,
+@@ -162,6 +183,16 @@
+                                        uint64_t last_notify_ms,
+                                        uint64_t heartbeat_ms);
+ 
++void sheng_battmgr_hr_guard_init(ShengHardResetGuard *g);
++void sheng_battmgr_hr_guard_note_mipps(ShengHardResetGuard *g, uint64_t now_ms);
++int sheng_battmgr_hr_guard_ucsi(ShengHardResetGuard *g, int ucsi_connected, uint32_t generation,
++                                int cable_known, uint32_t prev_generation,
++                                int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms);
++int sheng_battmgr_hr_guard_usb_drop(ShengHardResetGuard *g, int ucsi_connected, int vbus_collapsed,
++                                    int cable_known, int usb_already_disconnected,
++                                    int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms);
++void sheng_battmgr_hr_guard_usb_online(ShengHardResetGuard *g);
++
+ void sheng_battmgr_ac_debounce_init(ShengAcDebounce *d);
+ int sheng_battmgr_ac_debounce(ShengAcDebounce *d, int external_known, int raw_external,
+                               int ucsi_disconnected, uint64_t now_ms, int *effective_out);
+--- a/package/ShengChargeThermal.h
++++ b/package/ShengChargeThermal.h
+@@ -119,62 +119,60 @@
+     uint8_t write_due;
+ } ShengCtOutput;
+ 
+-/* Compact handheld [MONITOR-BAT] table for Xiaomi 13 (fuxi):
+- * Keep ADSP BATT_CHG_CTRL_LIM (thermal_level) at 0 below 50 C so 67W MiPPS runs at full
+- * speed without ADSP hardware double-throttling; high-temp backstop ramps 7..15 across 50..55 C. */
++/* Compact handheld [MONITOR-BAT] table for Xiaomi 13 (fuxi). */
+ static const ShengCtMonitorStep kShengCtMonitorBat[SHENG_CT_MONITOR_LEVELS] SHENG_CT_RO_CONST = {
+-    { 33000, 31000,    0u },
+-    { 34000, 33000,    0u },
+-    { 35000, 34000,    0u },
+-    { 37000, 35000,    0u },
+-    { 38500, 37000,    0u },
+-    { 39000, 38500,    0u },
+-    { 39500, 39300,    0u },
+-    { 50000, 48500,  700u },
+-    { 51500, 50000,  900u },
+-    { 53000, 51500, 1100u },
+-    { 54000, 52500, 1300u },
+-    { 55000, 53500, 1500u },
+-};
+-
+-/* fuxi 67 W normal screen-on curve (12.2 A max FCC -> 300 mA safety floor at 55.5 C). */
++    { 33000, 31000,  300u },
++    { 34000, 33000,  700u },
++    { 35000, 34000,  700u },
++    { 37000, 35000,  800u },
++    { 38500, 37000,  900u },
++    { 39000, 38500, 1000u },
++    { 39500, 39300, 1000u },
++    { 41000, 40000, 1100u },
++    { 42000, 41000, 1300u },
++    { 43000, 42000, 1400u },
++    { 44000, 43000, 1400u },
++    { 45000, 44000, 1500u },
++};
++
++/* fuxi 67 W normal screen-on curve (12.2 A max FCC -> 300 mA safety floor). */
+ static const ShengCtSicStep kShengCtSicNormal[SHENG_CT_SIC_NORMAL_LEVELS] SHENG_CT_RO_CONST = {
+     { 15000, 14000,     0,        0,      0, 0, 12200u, 12200u },
+-    { 40000, 38000, 42000,        0,      0, 0, 12200u, 12200u },
+-    { 45000, 43500, 46000,  8000000, 500000, 0, 12200u,  8000u },
+-    { 48000, 46500, 49000,  8000000, 500000, 0, 10000u,  6000u },
+-    { 50000, 48500, 51000,  8000000, 500000, 0,  8000u,  4000u },
+-    { 52000, 50500, 53000,  8000000, 500000, 0,  5000u,  2200u },
+-    { 53500, 52500, 53500,  8000000, 500000, 0,  1000u,  1000u },
+-    { 54500, 53500, 54500,  8000000, 500000, 0,   500u,   500u },
+-    { 55500, 54500, 55500,  8000000, 500000, 0,   300u,   300u },
++    { 33500, 29000, 34700,        0,      0, 0, 12200u, 12200u },
++    { 35500, 34500, 36000,  8000000, 500000, 0, 12200u,  5500u },
++    { 38000, 37000, 38800,  8000000, 500000, 0, 10000u,  4500u },
++    { 39500, 39000, 40000,  8000000, 500000, 0,  8000u,  3200u },
++    { 40500, 39700, 42500,  8000000, 500000, 0,  5000u,  2200u },
++    { 43500, 43000, 43500,  8000000, 500000, 0,  1000u,  1000u },
++    { 44500, 44000, 44500,  8000000, 500000, 0,   500u,   500u },
++    { 45500, 45000, 45500,  8000000, 500000, 0,   300u,   300u },
+ };
+ 
+ /* fuxi 67 W / 50 W screen-off charging-only curve. */
+ static const ShengCtSicStep kShengCtSicChgOnly[SHENG_CT_SIC_CHGONLY_LEVELS] SHENG_CT_RO_CONST = {
+     { 15000, 14000,     0,        0,      0, 0, 12200u, 12200u },
+-    { 40000, 38000, 42000,        0,      0, 0, 12200u, 12200u },
+-    { 45000, 43500, 46000,  8000000, 500000, 0, 12200u,  7000u },
+-    { 48000, 46500, 49000,  8000000, 500000, 0, 10000u,  5000u },
+-    { 50000, 48500, 51000,  8000000, 500000, 0,  7000u,  3500u },
+-    { 52000, 50500, 53000,  8000000, 500000, 0,  4000u,  2500u },
+-    { 54000, 53000, 54000,  8000000, 500000, 0,  1000u,  1000u },
+-    { 55000, 54000, 55000,  8000000, 500000, 0,   500u,   500u },
+-    { 55500, 54500, 55500,  8000000, 500000, 0,   300u,   300u },
+-};
+-
+-/* fuxi sustained 3D gaming curve. */
++    { 33500, 29000, 34500,        0,      0, 0, 11000u, 11000u },
++    { 35500, 34500, 37100,  8000000, 500000, 0, 10000u,  5000u },
++    { 38500, 37500, 39200,  8000000, 500000, 0,  8000u,  4200u },
++    { 39500, 39000, 40000,  8000000, 500000, 0,  5500u,  2800u },
++    { 40500, 39700, 42800,  8000000, 500000, 0,  3200u,  2500u },
++    { 44000, 43500, 44000,  8000000, 500000, 0,  1000u,  1000u },
++    { 45000, 44500, 45000,  8000000, 500000, 0,   500u,   500u },
++    { 45500, 45000, 45500,  8000000, 500000, 0,   300u,   300u },
++};
++
++/* fuxi sustained 3D gaming curve (aggressive thermal shed to avoid skin heat soak). */
+ static const ShengCtSicStep kShengCtSicTgame[SHENG_CT_SIC_TGAME_LEVELS] SHENG_CT_RO_CONST = {
+     { 15000, 14000,     0,        0,      0, 0, 12200u, 12200u },
+-    { 35000, 33000,     0,        0,      0, 0, 12200u, 12200u },
+-    { 40000, 38000,     0,        0,      0, 0, 12200u, 12200u },
+-    { 44000, 42000, 45500,        0,      0, 0, 10000u, 10000u },
+-    { 46000, 44500, 47500,  8000000, 500000, 0,  9000u,  6000u },
+-    { 48000, 46500, 49000,  8000000, 500000, 0,  6000u,  2500u },
+-    { 50500, 49000, 52000,  8000000, 500000, 0,  3500u,  1800u },
+-    { 53500, 52500, 53500,  8000000, 500000, 0,  2000u,  1200u },
+-    { 55000, 54000, 55000,  8000000, 500000, 0,  1200u,   600u },
+-    { 56000, 55000, 56000,  5000000, 500000, 0,   500u,   500u },
++    { 28000, 25000,     0,        0,      0, 0, 12200u, 12200u },
++    { 30000, 29000,     0,        0,      0, 0, 12200u, 12200u },
++    { 34000, 32500, 35500,        0,      0, 0, 10000u, 10000u },
++    { 36000, 35000, 37500,  8000000, 500000, 0,  9000u,  6000u },
++    { 38000, 37500, 39000,  8000000, 500000, 0,  6000u,  1000u },
++    { 40500, 39500, 42000,  8000000, 500000, 0,  3000u,  1800u },
++    { 43500, 42500, 43500,  8000000, 500000, 0,  2000u,  1200u },
++    { 45000, 44500, 45000,  8000000, 500000, 0,  1200u,   600u },
++    { 46000, 45500, 46000,  5000000, 500000, 0,   500u,   500u },
+ };
+ 
+ static inline void sheng_ct_init(ShengChargeThermal *st)
+@@ -275,8 +273,8 @@
+ 
+ static inline uint8_t sheng_ct_update_jeita(uint8_t cur_tier, int32_t battery_mc)
+ {
+-    static const int32_t kTrig[3] SHENG_CT_RO_CONST = { 55000, 56000, 57000 };
+-    static const int32_t kClr[3]  SHENG_CT_RO_CONST = { 53500, 54500, 55500 };
++    static const int32_t kTrig[3] SHENG_CT_RO_CONST = { 45000, 46000, 47000 };
++    static const int32_t kClr[3]  SHENG_CT_RO_CONST = { 43500, 44500, 45500 };
+     if (battery_mc == SHENG_CT_TEMP_NONE) return 0u;
+     uint8_t tier = 0u;
+     for (unsigned i = 0; i < 3u; ++i) {
+@@ -354,8 +352,14 @@
+     uint32_t max_lvl = (in->max_level >= 1u && in->max_level <= SHENG_CT_MAX_THERMAL_LEVEL)
+                        ? in->max_level : SHENG_CT_MAX_THERMAL_LEVEL;
+     uint32_t level = 0u;
+-    if (mon_idx >= 0 && st->profile == SHENG_CT_PROFILE_NORMAL) {
+-        level = (uint32_t)(kShengCtMonitorBat[mon_idx].target / 100u);
++    if (mon_idx >= 0) {
++        const uint32_t mon_lvl = (uint32_t)(kShengCtMonitorBat[mon_idx].target / 100u);
++        /* Screen-on NORMAL uses full 12-step MONITOR-BAT curve; CHG_ONLY / TGAME still enforce the
++         * top safety backstop steps (>= 44 C -> level 14, >= 45 C -> level 15) unconditionally so
++         * wired ADSP BATT_CHG_CTRL_LIM and 50 W Qi wireless thermal_level always shed skin heat. */
++        if (st->profile == SHENG_CT_PROFILE_NORMAL || mon_idx >= 10) {
++            level = mon_lvl;
++        }
+     }
+ 
+     const ShengCtSicStep *sic_table = kShengCtSicNormal;
+@@ -420,18 +424,24 @@
+         st->wls_hot = 0u;
+     }
+ 
++    /* Safety backstops apply unconditionally across ALL profiles (NORMAL, CHG_ONLY, TGAME):
++     * take the stricter (lower) FCC cap and stricter (higher) thermal_level so screen-off and
++     * gaming charging always throttle both wired ADSP BATT_CHG_CTRL_LIM and 50 W Qi wireless. */
+     uint32_t eff_fcc = st->sic_fcc_ua;
+     if (st->jeita_tier >= 3u) {
+         if (eff_fcc > 300000u) eff_fcc = 300000u;
+-        if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
++        if (level < 15u) level = 15u;
+     } else if (st->jeita_tier == 2u) {
+         if (eff_fcc > 500000u) eff_fcc = 500000u;
+-        if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
++        if (level < 15u) level = 15u;
+     } else if (st->jeita_tier == 1u) {
+         if (eff_fcc > 1000000u) eff_fcc = 1000000u;
+-        if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 14u) level = 14u;
+-    }
+-    if ((st->usb_hot || st->wls_hot) && eff_fcc > 1000000u) eff_fcc = 1000000u;
++        if (level < 14u) level = 14u;
++    }
++    if (st->usb_hot || st->wls_hot) {
++        if (eff_fcc > 1000000u) eff_fcc = 1000000u;
++        if (level < 14u) level = 14u;
++    }
+ 
+     if (level > max_lvl) level = max_lvl;
+     if (eff_fcc < SHENG_CT_FCC_MIN_UA) eff_fcc = SHENG_CT_FCC_MIN_UA;
+--- a/package/tests/battery_snapshot_host.c
++++ b/package/tests/battery_snapshot_host.c
+@@ -38,6 +38,9 @@
+ 	int fg1_full_mah;
+ 	int usb_online;
+ 	int usb_type;
++	int usb_adapter;
++	int real_type;
++	int usb_limit_ua;
+ 	int usb_uv;
+ 	int usb_ua;
+ 	int wls_online;
+@@ -93,9 +96,9 @@
+ 			case 1: val = c->usb_uv; break;
+ 			case 3: val = c->usb_ua; break;
+ 			case 4: val = c->usb_ua; break;
+-			case 5: val = 500000; break;
++			case 5: val = c->usb_limit_ua > 0 ? c->usb_limit_ua : 500000; break;
+ 			case 6: val = c->usb_type; break;
+-			case 7: val = c->usb_type; break;
++			case 7: val = c->usb_adapter != 0 ? c->usb_adapter : c->usb_type; break;
+ 			default: val = 0; break;
+ 			}
+ 		} else if (op == SHENG_BATTMGR_OP_WLS_GET) {
+@@ -108,7 +111,7 @@
+ 			}
+ 		} else if (op == SHENG_BATTMGR_OP_BOARD_GET) {
+ 			switch (prop) {
+-			case 0x07: val = c->usb_type; break;
++			case 0x07: val = c->real_type != 0 ? c->real_type : c->usb_type; break;
+ 			case 0x18: val = c->pd_verified; break;
+ 			case 0x33: val = c->power_max_w; break;
+ 			case 0x8a: val = c->fg1_rem_mah; break;
+@@ -141,8 +144,21 @@
+ 	assert(sheng_battmgr_max_capacity_percent(4700, 4500) == 100);
+ 	assert(sheng_battmgr_max_capacity_percent(1, 4500) == 1);
+ 
+-	/* 2. AdapterDetails.Description & AdapterPowerTier mapping */
+-	assert(strcmp(sheng_battmgr_adapter_description(0xe000400bu), "wireless charger") == 0);
++	/* 2. AdapterDetails.Description, V57AP wireless family table & AdapterPowerTier mapping */
++	assert(SHENG_BATTMGR_FAMILY_WIRELESS == 0xe0024001u);
++	assert((uint64_t)(int64_t)(int32_t)SHENG_BATTMGR_FAMILY_WIRELESS == 0xffffffffe0024001ULL);
++	assert(sheng_battmgr_family_is_wireless(0xe0024001u) == 1);
++	assert(sheng_battmgr_family_is_wireless(0xe0024002u) == 1);
++	assert(sheng_battmgr_family_is_wireless(0xe0024004u) == 1);
++	assert(sheng_battmgr_family_is_wireless(0xe0024005u) == 0); /* excluded in V57AP lookup table */
++	assert(sheng_battmgr_family_is_wireless(0xe0024006u) == 1);
++	assert(sheng_battmgr_family_is_wireless(0xe0024008u) == 1);
++	assert(sheng_battmgr_family_is_wireless(0xe0024009u) == 0);
++	assert(sheng_battmgr_family_is_wireless(0xe000400bu) == 0);
++	assert(sheng_battmgr_family_is_wireless(0xe000400au) == 0);
++	assert(sheng_battmgr_family_is_wireless(0u) == 0);
++	assert(strcmp(sheng_battmgr_adapter_description(0xe0024001u), "wireless charger") == 0);
++	assert(strcmp(sheng_battmgr_adapter_description(0xe0024008u), "wireless charger") == 0);
+ 	assert(strcmp(sheng_battmgr_adapter_description(0xe000400au), "pd charger") == 0);
+ 	assert(strcmp(sheng_battmgr_adapter_description(0xe0004004u), "usb charger") == 0);
+ 	assert(strcmp(sheng_battmgr_adapter_description(0xe0004009u), "usb charger") == 0);
+@@ -215,7 +231,8 @@
+ 	feed_cycle_spec(&bm, &qi_50w);
+ 	sheng_battmgr_snapshot(&bm, &s);
+ 	assert(s.external == 1 && s.usb_online == 0 && s.wireless == 1 && s.charging == 1);
+-	assert(s.adapter_family == 0xe000400bu && s.adapter_mv == 19500 && s.adapter_ma == 2500 && s.adapter_watts == 49);
++	assert(s.adapter_family == 0xe0024001u && s.adapter_mv == 19500 && s.adapter_ma == 2500 && s.adapter_watts == 49);
++	assert(sheng_battmgr_family_is_wireless(s.adapter_family) == 1);
+ 	assert(strcmp(sheng_battmgr_adapter_description(s.adapter_family), "wireless charger") == 0);
+ 
+ 	/* Verify wireless thermal level write sends OP_BOARD_SET (0x51) prop 0x47 */
+@@ -303,6 +320,178 @@
+ 	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 1);
+ 	assert(sheng_battmgr_should_notify_status(&base, NULL, 1, 35000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 0);
+ 
+-	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi + prop 11 + WLS 0x47 + nominal mV + status notify)\n");
++	/* 9. SDP ICL debounce & sticky 500 mA recovery when upgrading to 9V PD */
++	{
++		ShengBattmgr lbm;
++		sheng_battmgr_init(&lbm);
++
++		/* 9a. Transient 1-cycle SDP (100 mA unconfigured) right at wall-charger attach MUST NOT write 500 mA */
++		CycleSpec sdp_100ma = mac_sdp;
++		sdp_100ma.usb_limit_ua = 100000;
++		feed_cycle_spec(&lbm, &sdp_100ma);
++		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 1u);
++
++		/* Upgrading to 9V PD on cycle 2 cancels SDP debounce cleanly */
++		CycleSpec pd_9v = mipps;
++		pd_9v.usb_type = 1;      /* Xiaomi 13 live ADSP reports BmUsbType=1 even on PD */
++		pd_9v.usb_adapter = 6;
++		pd_9v.real_type = 6;
++		pd_9v.usb_uv = 9000000;
++		pd_9v.usb_ua = 2000000;
++		pd_9v.usb_limit_ua = 100000;
++		feed_cycle_spec(&lbm, &pd_9v);
++		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 0u);
++
++		/* 9b. High-voltage (>6V) with stale BmUsbType=1 never caps ICL to 500 mA */
++		CycleSpec hv_stale = sdp_100ma;
++		hv_stale.usb_uv = 9000000;
++		feed_cycle_spec(&lbm, &hv_stale);
++		feed_cycle_spec(&lbm, &hv_stale);
++		feed_cycle_spec(&lbm, &hv_stale);
++		assert(lbm.limit_due == 0u);
++
++		/* 9c. Stable 5V Mac SDP (3 cycles) writes 500 mA ICL, then upgrading to 9V PD while ADSP
++		 *     is still stuck at 500 mA lifts our vote back to BmUsbMax (2000 mA)! */
++		feed_cycle_spec(&lbm, &sdp_100ma);
++		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 1u);
++		feed_cycle_spec(&lbm, &sdp_100ma);
++		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 2u);
++		feed_cycle_spec(&lbm, &sdp_100ma);
++		assert(lbm.limit_due == 500000u);
++
++		uint8_t lreq[SHENG_BATTMGR_REQUEST_BYTES];
++		assert(sheng_battmgr_next(&lbm, lreq) == SHENG_BATTMGR_REQUEST_BYTES);
++		assert(get32_le(lreq + 8) == SHENG_BATTMGR_OP_USB_SET);
++		assert(get32_le(lreq + 16) == 5u && get32_le(lreq + 20) == 500000u);
++		uint8_t lrsp[24];
++		put32_le(lrsp + 0, SHENG_BATTMGR_OWNER);
++		put32_le(lrsp + 4, SHENG_BATTMGR_TYPE_REQUEST);
++		put32_le(lrsp + 8, SHENG_BATTMGR_OP_USB_SET);
++		put32_le(lrsp + 12, 5u);
++		put32_le(lrsp + 16, 500000u);
++		put32_le(lrsp + 20, 0u);
++		assert(sheng_battmgr_receive(&lbm, lrsp, sizeof(lrsp)) == BmAnswer);
++		assert(lbm.limit_written_ua == 500000u && lbm.limit_sets == 1u);
++
++		/* Drain the refresh triggered by USB_SET with 9V PD stuck at 500 mA ICL */
++		CycleSpec pd_stuck = pd_9v;
++		pd_stuck.usb_limit_ua = 500000;
++		for (unsigned step = 0; step < 96; ++step) {
++			uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
++			uint32_t n = sheng_battmgr_next(&lbm, req);
++			if (!n) break;
++			uint32_t op = get32_le(req + 8), prop = get32_le(req + 16);
++			int32_t val = 0;
++			if (op == SHENG_BATTMGR_OP_USB_GET) {
++				if (prop == 0) val = 1;
++				else if (prop == 1) val = pd_stuck.usb_uv;
++				else if (prop == 3 || prop == 4) val = pd_stuck.usb_ua;
++				else if (prop == 5) val = pd_stuck.usb_limit_ua;
++				else if (prop == 6) val = pd_stuck.usb_type;
++				else if (prop == 7) val = pd_stuck.usb_adapter;
++			} else if (op == SHENG_BATTMGR_OP_BOARD_GET && prop == 0x07u) {
++				val = pd_stuck.real_type;
++			}
++			uint8_t rsp[24];
++			put32_le(rsp + 0, SHENG_BATTMGR_OWNER);
++			put32_le(rsp + 4, SHENG_BATTMGR_TYPE_REQUEST);
++			put32_le(rsp + 8, op);
++			put32_le(rsp + 12, prop);
++			put32_le(rsp + 16, (uint32_t)val);
++			put32_le(rsp + 20, 0u);
++			if (sheng_battmgr_receive(&lbm, rsp, sizeof(rsp)) == BmCycleDone) break;
++		}
++		assert(lbm.limit_due == 2000000u);
++		assert(sheng_battmgr_next(&lbm, lreq) == SHENG_BATTMGR_REQUEST_BYTES);
++		assert(get32_le(lreq + 8) == SHENG_BATTMGR_OP_USB_SET && get32_le(lreq + 20) == 2000000u);
++		put32_le(lrsp + 16, 2000000u);
++		assert(sheng_battmgr_receive(&lbm, lrsp, sizeof(lrsp)) == BmAnswer);
++		assert(lbm.limit_written_ua == 2000000u && lbm.limit_sets == 2u);
++
++		/* 9d. Unplug resets limit tracking cleanly */
++		feed_cycle_spec(&lbm, &unplugged);
++		assert(lbm.limit_port == -1 && lbm.limit_tries == 0u && lbm.sdp_confirm == 0u && lbm.limit_written_ua == 0u);
++	}
++
++	/* 10. IOPMrootDomain AC sync, power-change detection, and ChargerData.SlowChargingReason */
++	{
++		int last_ext = -1, root_sent = -1;
++		/* No root yet: defers sync until root appears */
++		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 0) == 0 && root_sent == -1);
++		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 1) == 1 && root_sent == 1);
++		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 1) == 0);
++		assert(sheng_battmgr_power_change(&last_ext, 1, 1) == BmPowerSame && last_ext == 1);
++		assert(sheng_battmgr_power_change(&last_ext, 1, 0) == BmPowerDisconnected && last_ext == 0);
++		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 0, 1) == 1 && root_sent == 0);
++		assert(sheng_battmgr_power_change(&last_ext, 1, 1) == BmPowerConnected && last_ext == 1);
++		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 1) == 1 && root_sent == 1);
++		assert(sheng_battmgr_should_request_user_active(BmPowerSame, 1, 1) == 0);
++		assert(sheng_battmgr_should_request_user_active(BmPowerConnected, 0, 1) == 0);
++		assert(sheng_battmgr_should_request_user_active(BmPowerConnected, 1, 1) == 1);
++
++		/* SlowChargingReason: 0 when off/fast, 0x1 for 500mA SDP, 0x2 for thermal limit, 0x3 for both */
++		assert(sheng_battmgr_slow_charging_reason(0, 0, 0, 0u, 0, 0, 0u, 0u, 0, 0) == 0u);
++		assert(sheng_battmgr_slow_charging_reason(1, 0, 0, 0xe0004000u, 2, 500, 5u, 1u, 0, 0) == 0u);
++		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe000400au, 67, 6100, 0u, 0u, 0, 0) == 0u);
++		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe0004000u, 2, 500, 0u, 0u, 0, 0) == 0x1u);
++		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe000400au, 67, 6100, 4u, 0u, 0, 0) == 0x2u);
++		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe0004000u, 2, 500, 4u, 1u, 0, 0) == 0x3u);
++		assert(sheng_battmgr_slow_charging_reason(1, 1, 1, 0xe0024001u, 50, 2500, 0u, 0u, 0, 0) == 0u);
++		assert(sheng_battmgr_slow_charging_reason(1, 1, 1, 0xe0024001u, 50, 2500, 0u, 0u, 0, 1) == 0x2u);
++	}
++
++	/* 11. PD Hard Reset guard persistence across brief UCSI vSafe0V disconnects & reset on >= 1500 ms unplug */
++	{
++		ShengHardResetGuard g;
++		sheng_battmgr_hr_guard_init(&g);
++
++		/* Initial attach gen=1 */
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 1u, 0, 0u, 0, 0u, 1000u) == 0);
++		sheng_battmgr_hr_guard_note_mipps(&g, 1200u);
++
++		/* Hard Reset #1: UCSI briefly drops connected=0 + gen=2 at t=1500, BmUsbOnline=0 at t=1550 (must NOT double-count) */
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 2u, 1, 1u, 1, 11u, 1500u) == 0);
++		assert(g.resets == 1u && g.blocked == 0u && g.last_state == 11u);
++		assert(sheng_battmgr_hr_guard_usb_drop(&g, 0, 1, 1, 0, 0, 0u, 1550u) == 0);
++		assert(g.resets == 1u && g.blocked == 0u);
++
++		/* Charger recovers VBUS after 300 ms (< 1500 ms): MUST preserve resets=1! */
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 3u, 1, 2u, 0, 0u, 1800u) == 0);
++		assert(g.resets == 1u && g.blocked == 0u);
++		sheng_battmgr_hr_guard_usb_online(&g);
++
++		/* Hard Reset #2 during MiPPS retry at t=2200 -> trips breaker (resets=2, blocked=1) */
++		sheng_battmgr_hr_guard_note_mipps(&g, 2000u);
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 4u, 1, 3u, 1, 12u, 2200u) == 1);
++		assert(g.resets == 2u && g.blocked == 1u && g.last_state == 12u);
++
++		/* Brief 400 ms vSafe0V recovery at t=2600 MUST keep blocked=1 (loop breaker holds standard PD) */
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 5u, 1, 4u, 0, 0u, 2600u) == 0);
++		assert(g.resets == 2u && g.blocked == 1u);
++
++		/* Even another brief 1499 ms disconnect MUST NOT clear blocked=1 */
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 6u, 1, 5u, 0, 0u, 10000u) == 0);
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 7u, 1, 6u, 0, 0u, 11499u) == 0);
++		assert(g.blocked == 1u);
++
++		/* Confirmed physical unplug (>= 1500 ms continuous UCSI disconnect) resets guard cleanly */
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 8u, 1, 7u, 0, 0u, 20000u) == 0);
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 9u, 1, 8u, 0, 0u, 21500u) == 0);
++		assert(g.resets == 0u && g.blocked == 0u && g.last_state == 0u);
++
++		/* Coalesced generation bump (connected stays 1) during MiPPS also counts & trips cleanly */
++		sheng_battmgr_hr_guard_note_mipps(&g, 22000u);
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 10u, 1, 9u, 1, 8u, 22300u) == 0);
++		assert(g.resets == 1u && g.blocked == 0u);
++		/* Stale BmUsbOnline=0 from that coalesced drop does not double-count */
++		assert(sheng_battmgr_hr_guard_usb_drop(&g, 1, 1, 1, 0, 0, 0u, 22350u) == 0);
++		assert(g.resets == 1u && g.blocked == 0u);
++		sheng_battmgr_hr_guard_usb_online(&g);
++		sheng_battmgr_hr_guard_note_mipps(&g, 23000u);
++		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 11u, 1, 10u, 1, 9u, 23200u) == 1);
++		assert(g.resets == 2u && g.blocked == 1u);
++	}
++
++	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi 0xe0024001 + prop 11 + WLS 0x47 + nominal mV + status notify + SDP ICL + root AC + slow-chg + HR guard)\n");
+ 	return 0;
+ }
+--- a/package/tests/fuxi_adc5_host.c
++++ b/package/tests/fuxi_adc5_host.c
+@@ -1,31 +1,81 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+-/* Host ASan/UBSan test for FuxiAdc5Therm.h:
+- *  - Verifies pmk8550_xo_therm (0x044) maps to xo_mc / FUXI_ADC5_BIT_XO.
+- *  - Verifies pm8550_wlan_therm (0x146, cpu_therm) maps to cpu_mc / SHENG_ADC5_BIT_CPU.
+- *  - Verifies all 10 Xiaomi 13 board thermistor channels convert cleanly with kShengAdcmap7_100k
+- *    and fuxi_adc5_read_xo_mc() reads SID 0 ch 0x44 directly. */
++/* Host ASan/UBSan test for FuxiAdc5Therm.h & ShengChargeThermal.h:
++ *  - Verifies kShengAdcmap7_100k returns exact millidegrees Celsius (degC * 1000, NOT Q10 degC * 1024)
++ *    at boundaries (-40000 mC, 127000 mC), 0 C, room temp (25000 mC), and hot temp (80000 mC).
++ *  - Verifies strict monotonicity and negative-temperature rounding across all 16384 valid ADC codes.
++ *  - Verifies pmk8550_xo_therm (0x044) vs pm8550_wlan_therm (0x146) channel separation & fail-closed init.
++ *  - Verifies ShengChargeThermal.h JEITA 45/46/47 C thermal_level & FCC backstops apply unconditionally
++ *    across NORMAL, CHG_ONLY (screen-off), and TGAME (gaming) profiles, plus USB/WLS coil hot caps. */
+ #include <assert.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+ 
+ #include "FuxiAdc5Therm.h"
++#include "ShengChargeThermal.h"
+ 
+-int main(void) {
+-    /* 1. Ratiometric 100k pull-up conversion: code = 8192 (half-scale -> R = 100 kOhm -> 25.6 C) */
++static void test_adc5_lut_and_conversion(void)
++{
+     int32_t mc = 0;
++
++    /* 1. Exact millidegrees Celsius at LUT resistance grid points & boundaries. */
++    assert(sheng_adc5_res_to_temp_mc(5000000ll) == -40000); /* below -40 C clamps to -40000 mC */
++    assert(sheng_adc5_res_to_temp_mc(4250657ll) == -40000); /* -40.000 C exact */
++    assert(sheng_adc5_res_to_temp_mc(2149108ll) == -30000); /* -30.000 C exact */
++    assert(sheng_adc5_res_to_temp_mc(355598ll)  ==      0); /*   0.000 C exact */
++    assert(sheng_adc5_res_to_temp_mc(100000ll)  ==  25000); /*  25.000 C exact (R25 = 100 kOhm) */
++    assert(sheng_adc5_res_to_temp_mc(40897ll)   ==  45000); /*  45.000 C exact (JEITA tier 1) */
++    assert(sheng_adc5_res_to_temp_mc(11350ll)   ==  78000); /*  78.000 C exact (xo_therm tier 1) */
++    assert(sheng_adc5_res_to_temp_mc(10574ll)   ==  80000); /*  80.000 C exact (xo_therm tier 2) */
++    assert(sheng_adc5_res_to_temp_mc(5412ll)    == 100000); /* 100.000 C exact */
++    assert(sheng_adc5_res_to_temp_mc(2420ll)    == 127000); /* 127.000 C exact */
++    assert(sheng_adc5_res_to_temp_mc(1000ll)    == 127000); /* above 127 C clamps to 127000 mC */
++
++    /* Midpoint interpolation checks for negative and positive ranges (nearest rounding). */
++    assert(sheng_adc5_res_to_temp_mc((4250657ll + 3962085ll) / 2ll) == -39500);
++    assert(sheng_adc5_res_to_temp_mc((375597ll + 355598ll) / 2ll) == -500);
++    assert(sheng_adc5_res_to_temp_mc((104848ll + 100000ll) / 2ll) == 24500);
++
++    /* 2. Ratiometric 100k pull-up ADC code conversions (true mC, NOT +2.4% Q10). */
++    /* code = 8192 -> R = 100000 Ohm -> exact 25000 mC (previously buggy 25600) */
+     assert(sheng_adc5_code_to_temp_mc(8192u, &mc) == 0);
+-    assert(mc == 25600);
++    assert(mc == 25000);
+ 
+-    /* Hotter temperature (lower NTC resistance): R ~ 12192 Ohm -> code ~ 1781 -> ~77.8 C */
+-    assert(sheng_adc5_code_to_temp_mc(1781u, &mc) == 0);
+-    assert(mc >= 77000 && mc <= 78500);
++    /* Hot temp: 80 C (R = 10574 Ohm -> code 1567 gives R = 10575 -> 79997 mC; code 1566 gives 80016 mC) */
++    assert(sheng_adc5_code_to_temp_mc(1567u, &mc) == 0);
++    assert(mc >= 79990 && mc <= 80010);
++    assert(sheng_adc5_code_to_temp_mc(1566u, &mc) == 0);
++    assert(mc >= 80000 && mc <= 80030);
+ 
+-    /* Invalid codes must fail closed */
++    /* 78 C xo_therm threshold: code 1670 -> R = 11349 -> 78002 mC */
++    assert(sheng_adc5_code_to_temp_mc(1670u, &mc) == 0);
++    assert(mc >= 77990 && mc <= 78010);
++
++    /* Negative temp boundary: code = 16008 -> R = 4257446 > 4250657 -> exact -40000 mC */
++    assert(sheng_adc5_code_to_temp_mc(16008u, &mc) == 0);
++    assert(mc == -40000);
++
++    /* Extreme hot boundary: code = 0 -> R = 0 -> exact 127000 mC */
++    assert(sheng_adc5_code_to_temp_mc(0u, &mc) == 0);
++    assert(mc == 127000);
++
++    /* Full monotonicity check across all valid codes [0, 16383]: temp_mc must be non-increasing. */
++    int32_t prev = 127000;
++    for (uint16_t code = 0u; code < SHENG_ADC5_RATIO_MAX_ADC7; ++code) {
++        int32_t cur = 0;
++        assert(sheng_adc5_code_to_temp_mc(code, &cur) == 0);
++        assert(cur <= prev);
++        assert(cur >= -40000 && cur <= 127000);
++        prev = cur;
++    }
++    assert(prev == -40000);
++
++    /* Invalid codes must fail closed. */
+     assert(sheng_adc5_code_to_temp_mc(SHENG_ADC5_USR_DATA_CHECK, &mc) != 0);
+     assert(sheng_adc5_code_to_temp_mc(SHENG_ADC5_RATIO_MAX_ADC7, &mc) != 0);
++    assert(sheng_adc5_code_to_temp_mc(8192u, NULL) != 0);
+ 
+-    /* 2. Channel bitmask & struct separation invariants */
++    /* 3. Channel bitmask & struct separation invariants. */
+     assert(FUXI_ADC5_XO_SID == 0u && FUXI_ADC5_XO_CH == 0x44u);
+     assert(FUXI_ADC5_WLAN_SID == 1u && FUXI_ADC5_WLAN_CH == 0x46u);
+     assert(FUXI_ADC5_WLS_SID == 7u && FUXI_ADC5_WLS_CH == 0x49u);
+@@ -33,14 +83,114 @@
+     assert((FUXI_ADC5_BIT_XO & SHENG_ADC5_BIT_CPU) == 0u);
+     assert((SHENG_ADC5_MASK_VIRTUAL & FUXI_ADC5_BIT_XO) == 0u);
+ 
+-    /* 3. Unready device must fail closed with valid_mask == 0 */
++    /* 4. Unready device must fail closed with valid_mask == 0. */
+     struct sheng_adc5_dev dev;
+     memset(&dev, 0, sizeof(dev));
+     struct sheng_adc5_board_therms out;
+     sheng_adc5_read_board_therms(&dev, NULL, NULL, &out);
+     assert(out.valid_mask == 0u && out.xo_mc == 0 && out.cpu_mc == 0);
+     assert(fuxi_adc5_read_xo_mc(&dev, NULL, NULL, &mc) != 0);
++}
+ 
+-    printf("PASS: fuxi_adc5_host (10-channel mapping, 0x044 xo vs 0x146 cpu split, ratiometric 100k LUT)\n");
++static void test_charge_thermal_jeita_all_profiles(void)
++{
++    /* Verify JEITA 45/46/47 C thermal_level & FCC protection applies unconditionally across
++     * NORMAL (screen-on), CHG_ONLY (screen-off), and TGAME (gaming) profiles. */
++    const unsigned profiles[3] = {
++        SHENG_CT_PROFILE_NORMAL,
++        SHENG_CT_PROFILE_CHG_ONLY,
++        SHENG_CT_PROFILE_TGAME,
++    };
++    for (unsigned pi = 0u; pi < 3u; ++pi) {
++        ShengChargeThermal st;
++        sheng_ct_init(&st);
++        ShengCtOutput out;
++
++        ShengCtInput in;
++        memset(&in, 0, sizeof(in));
++        in.external = 1u;
++        in.board_valid = 1u;
++        in.dt_ms = 2000u;
++        in.max_level = 15u;
++        in.battery_mc = 32000;
++        in.quiet_mc = 32000;
++        in.cpu_mc = 32000;
++        in.wifi_mc = 32000;
++        in.charger0_mc = 32000;
++
++        if (profiles[pi] == SHENG_CT_PROFILE_CHG_ONLY) {
++            in.panel_off = 1u;
++            sheng_ct_step(&st, &in, &out);
++        } else if (profiles[pi] == SHENG_CT_PROFILE_TGAME) {
++            in.gpu_busy_pm = 700u;
++            in.dt_ms = 30000u;
++            sheng_ct_step(&st, &in, &out);
++        } else {
++            sheng_ct_step(&st, &in, &out);
++        }
++        assert(out.profile == profiles[pi]);
++        assert(out.jeita_tier == 0u);
++        assert(out.thermal_level == 0u);
++
++        /* Warm battery to 45 C (JEITA tier 1): MUST set thermal_level >= 14 and FCC <= 1000 mA
++         * even when virtual skin is kept cool (board NTCs = 36 C, battery = 45 C -> virtual ~40 C). */
++        in.dt_ms = 2000u;
++        in.battery_mc = 45000;
++        in.quiet_mc = 36000;
++        in.cpu_mc = 36000;
++        in.wifi_mc = 36000;
++        in.charger0_mc = 36000;
++        sheng_ct_step(&st, &in, &out);
++        assert(out.profile == profiles[pi]);
++        assert(out.jeita_tier == 1u);
++        assert(out.thermal_level >= 14u);
++        assert(out.fcc_ua <= 1000000u);
++
++        /* Battery 46 C (JEITA tier 2): MUST set thermal_level == 15 and FCC <= 500 mA. */
++        in.battery_mc = 46000;
++        sheng_ct_step(&st, &in, &out);
++        assert(out.jeita_tier == 2u);
++        assert(out.thermal_level == 15u);
++        assert(out.fcc_ua <= 500000u);
++
++        /* Battery 47 C (JEITA tier 3): MUST set thermal_level == 15 and FCC == 300 mA. */
++        in.battery_mc = 47000;
++        sheng_ct_step(&st, &in, &out);
++        assert(out.jeita_tier == 3u);
++        assert(out.thermal_level == 15u);
++        assert(out.fcc_ua == 300000u);
++
++        /* Cool battery below 43.5 C hysteresis clear -> JEITA clears cleanly. */
++        in.battery_mc = 40000;
++        in.quiet_mc = 30000;
++        in.cpu_mc = 30000;
++        in.wifi_mc = 30000;
++        in.charger0_mc = 30000;
++        sheng_ct_step(&st, &in, &out);
++        assert(out.jeita_tier == 0u);
++        if (profiles[pi] != SHENG_CT_PROFILE_NORMAL) {
++            assert(out.thermal_level == 0u);
++        }
++
++        /* 50 W Qi wireless coil hot (>= 54 C) while screen-off/gaming MUST raise thermal_level >= 14. */
++        in.wls_valid = 1u;
++        in.wls_mc = 54000;
++        sheng_ct_step(&st, &in, &out);
++        assert(out.wls_hot == 1u);
++        assert(out.thermal_level >= 14u);
++        assert(out.fcc_ua <= 1000000u);
++
++        /* Disconnect resets cleanly to level 0 and 12.2 A default FCC. */
++        in.external = 0u;
++        sheng_ct_step(&st, &in, &out);
++        assert(out.thermal_level == 0u && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA && out.write_due == 1u);
++    }
++}
++
++int main(void)
++{
++    test_adc5_lut_and_conversion();
++    test_charge_thermal_jeita_all_profiles();
++    printf("PASS: fuxi_adc5_host (exact mC LUT, monotonicity, 0x044 xo vs 0x146 cpu split, all-profile JEITA thermal_level)\n");
+     return 0;
+ }
