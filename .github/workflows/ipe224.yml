@@ -1,0 +1,2693 @@
+name: fuxi ipe224 paired XNU
+on:
+  push:
+    branches: [fuxi-24gb-512gb]
+    paths: [.github/workflows/ipe224.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  power:
+    if: github.repository == 'Anonymous89757/UniXNU-fuxi' && github.ref == 'refs/heads/fuxi-24gb-512gb'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+      WORK_DIR: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: d5f8031fd580f62348c37eae023348108bd29ff8
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/UniXNU
+          ref: 1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: backport
+          sparse-checkout: |
+            patches/Fuxi224-power.patch
+            patches/Fuxi224-memory.patch
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/FuxiCamera
+          ref: 2d11f9dc8cd7091d7ba94dda0ce6cd5621cad579
+          path: camera-donor
+      - name: Verify backport against the original board revision
+        shell: bash
+        run: |
+          set -eo pipefail
+          patch="$GITHUB_WORKSPACE/backport/patches/Fuxi224-power.patch"
+          echo "8e7d0a9bd5d38b026704c39d39b4d9b754d6e28fe4fa2d520718e295087a1f08  $patch" | shasum -a 256 -c -
+          git -C device apply --check "$patch"
+          git -C device apply "$patch"
+          mempatch="$GITHUB_WORKSPACE/backport/patches/Fuxi224-memory.patch"
+          echo "5ccdcb6cff8964c36c4ee796319d280573c000db1ed089ae55d98c3b3fc36dfc  $mempatch" | shasum -a 256 -c -
+          git -C device apply --check "$mempatch"
+          git -C device apply "$mempatch"
+          echo "e386905e7c1262345bdad754c63c752ee3755d66a069eb70a71cdb79d4f2241c  device/package/AdspProbe.cpp" | shasum -a 256 -c -
+          git -C device apply - <<'SMOOTH'
+          --- a/package/CpuFreqProbe.cpp
+          +++ b/package/CpuFreqProbe.cpp
+          @@ -1393,6 +1393,17 @@
+                               if (want < prevWant || (want < cur[d] && curKHz > antiCap)) thermalUrgent = true;
+                           }
+                       }
+          +            // Apply after all floor requests. Never raise an existing thermal cap.
+          +            if (capSnap && !gThermalLegacy) {
+          +                const uint32_t pct = fuxi_sustained_pct(d, capSnap->cpu_mc[d], pHotMc);
+          +                if (pct < 100u) {
+          +                    const uint32_t limit = (uint32_t)((uint64_t)l.khz[nonTurboMax] * pct / 100u);
+          +                    const unsigned floor = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
+          +                    if (want > nonTurboMax) want = nonTurboMax;
+          +                    while (want > floor && l.khz[want] > limit) --want;
+          +                    if (curKHz > limit) thermalUrgent = true;
+          +                }
+          +            }
+                       if (want > cur[d]) {
+                           cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+                       } else if (want < cur[d]) {
+          @@ -1721,8 +1732,8 @@
+           }
+           
+           extern "C" void sheng_cpufreq_probe(void) {
+          -    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 595, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+          -    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+          +    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 595, boostMs = 200, frameMs = 180, framePct = 60, primeFramePct = 85, hidBoost = 1;
+          +    unsigned boostEn = 0, boostMaxC = 68, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+               PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
+               PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
+               PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
+          --- a/package/ThermalPolicy.h
+          +++ b/package/ThermalPolicy.h
+          @@ -170,6 +170,19 @@
+           
+               if (mem_thermal_active && pct > 85u) pct = 85u;
+               return pct;
+          +}
+          +
+          +/* Keep short UI bursts, then cap sustained load before the emergency trips.
+          + * Gold and Prime share a rail. Use the hotter reading for both clusters. */
+          +static inline uint32_t fuxi_sustained_pct(unsigned domain, int32_t mc, int32_t p_hot_mc)
+          +{
+          +    if (domain && p_hot_mc != THERMAL_NONE && (mc == THERMAL_NONE || p_hot_mc > mc))
+          +        mc = p_hot_mc;
+          +    const int32_t start = domain ? 74000 : 78000;
+          +    if (mc == THERMAL_NONE || mc <= start) return 100u;
+          +    const uint32_t drop = domain ? 36u : 24u;
+          +    if (mc >= start + 18000) return 100u - drop;
+          +    return 100u - (uint32_t)(mc - start) * drop / 18000u;
+           }
+           
+           static inline uint32_t sheng_thermal_domain_cap_khz(
+          --- a/package/LegacyDisplayProbe.cpp
+          +++ b/package/LegacyDisplayProbe.cpp
+          @@ -420,9 +420,21 @@
+           struct SwapEvent { uint64_t submitted, offered, done; uint32_t number; };
+           static SwapEvent swapEvents[64];
+           static uint32_t swapEventCount;
+          +// Direct scanout offers only. Track idle gaps separately from animation cadence.
+          +static uint64_t lastOfferUs;
+          +static uint32_t offerBins[5];
+          +static void recordOffer(uint64_t now) {
+          +    uint64_t prev = __atomic_load_n(&lastOfferUs, __ATOMIC_RELAXED);
+          +    if (now <= prev || !__atomic_compare_exchange_n(&lastOfferUs, &prev, now, false,
+          +                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED) || !prev) return;
+          +    const uint64_t gap = now - prev;
+          +    unsigned bin = gap < 6000 ? 0 : gap < 12500 ? 1 : gap < 21000 ? 2 : gap < 50000 ? 3 : 4;
+          +    __atomic_fetch_add(&offerBins[bin], 1u, __ATOMIC_RELAXED);
+          +}
+           
+           void native_legacy_swap_stage(unsigned stage) {
+               const uint64_t now = probeNowUs();
+          +    if (stage == 1) recordOffer(now);
+               uint32_t total = swapEventCount;
+               if (stage == 0) {
+                   SwapEvent &e = swapEvents[total % 64];
+          @@ -751,6 +763,10 @@
+                          (int)native_wifi_mhi[0], native_wifi_mhi[1], native_wifi_mhi[3], native_wifi_mhi[4], native_wifi_mhi[5],
+                          native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
+                   const volatile uint32_t *d = native_legacy_direct;
+          +        uint32_t bins[5];
+          +        for (unsigned i=0; i<5; ++i) bins[i] = __atomic_exchange_n(&offerBins[i], 0u, __ATOMIC_RELAXED);
+          +        printf("[fuxi-cadence t=%us] hz=%u offers=%u/%u/%u/%u/%u\n",
+          +               sec, vsyncHz, bins[0], bins[1], bins[2], bins[3], bins[4]);
+                   printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u boot=%u ubwc=%u/%u layers=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d+%d/%d) | bl=%d(pwr=%u dbv=%d tx=%d/%d rc=%d mdp=%dus st0=%x)\n",
+                          sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
+                          native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
+          --- a/package/tests/thermal_policy_host.c
+          +++ b/package/tests/thermal_policy_host.c
+          @@ -11,6 +11,19 @@
+           
+           static void test_cpu_thermal_caps(void)
+           {
+          +    assert(fuxi_sustained_pct(1, THERMAL_NONE, THERMAL_NONE) == 100u);
+          +    assert(fuxi_sustained_pct(1, 74000, 73000) == 100u);
+          +    assert(fuxi_sustained_pct(1, 78000, 92000) == 64u);
+          +    assert(fuxi_sustained_pct(2, 95100, 96700) == 64u);
+          +    assert(fuxi_sustained_pct(0, 96000, 99000) == 76u);
+          +    for (unsigned d = 0; d < 3; ++d) {
+          +        uint32_t prev = 100;
+          +        for (int32_t t = 40000; t <= 115000; t += 100) {
+          +            uint32_t cap = fuxi_sustained_pct(d,t,t);
+          +            assert(cap <= prev && cap >= (d ? 64u : 76u));
+          +            prev = cap;
+          +        }
+          +    }
+               /* SM8550 non-turbo max kHz: d0=2016000, d1=2803200, d2=2956800, e_floor=768000 (MiCode / UniXNU-sheng). */
+               assert(FUXI_THERM_BOOST_MAX_MC == 95000);
+               assert(sheng_thermal_domain_cap_pct(0, 80000, 94999, 0, 0, 1, 0) == 100u);
+          SMOOTH
+          echo "90bf490ddb96c577f3ad69de12919fa81242e3008a74e55d25db5c74ca026426  device/package/CpuFreqProbe.cpp" | shasum -a 256 -c -
+          echo "d8cf8f9b9741d0a04fc53a4ede090b2fe262e445acb33833529e3f6d024f9230  device/package/ThermalPolicy.h" | shasum -a 256 -c -
+          echo "a10fc35230f0df8621dd75888a7644edc8ead59c3f507515e17e51c1317f0f35  device/package/LegacyDisplayProbe.cpp" | shasum -a 256 -c -
+          echo "af14f8a7a5250b90c5bdbd4c1765d07820ff9a20fac4fe67413baf9e23462e12  device/package/tests/thermal_policy_host.c" | shasum -a 256 -c -
+          cam=device/drivers/FuxiCamera
+          test "$(git -C "$cam" rev-parse HEAD)" = b7038c94ac47998c94a9307728394bec5a5ba636
+          test "$(git -C camera-donor rev-parse HEAD)" = 2d11f9dc8cd7091d7ba94dda0ce6cd5621cad579
+          for part in include kernel src tests tools; do
+            cp -R "camera-donor/$part/." "$cam/$part/"
+            diff -qr "camera-donor/$part" "$cam/$part"
+          done
+          git -C "$cam" apply - <<'CAMERA_STATS'
+          --- a/include/QcomCamPipeline.h
+          +++ b/include/QcomCamPipeline.h
+          @@ -652,7 +652,7 @@
+               uint8_t                  tp10_next_armed;   /* 1 from the arm to its RUP_DONE */
+               uint8_t                  ife_next_armed;    /* 1 when Path B next IOSurface/scratch is already armed */
+               uint8_t                  armed_ife_is_scratch;
+          -    uint8_t                  pad_arm;
+          +    uint8_t                  tp10_held;        /* CSID-only, completed slot + 1 pending address rotation */
+               uint32_t                 next_req_id;
+               uint32_t                 afd_hz;
+               uint32_t                 cdm_seq;
+          --- a/include/QcomCamIpeBps.h
+          +++ b/include/QcomCamIpeBps.h
+          @@ -718,7 +718,8 @@
+               uint32_t video_height;
+               uint32_t app_width;
+               uint32_t app_height;
+          -    uint32_t out_format;      /* ICP image format of the display and video outputs; 0 = NV12 */
+          +    uint32_t out_format;      /* ICP image format of the display output; 0 = NV12 */
+          +    uint32_t video_format;    /* and of the video output; 0 = as the display output */
+               uint8_t  num_passes;      /* 1 = Full only; 4 = Full+DS4+DS16+DS64 */
+               uint8_t  ica_rotation_en; /* 1 = 90/270 deg portrait output (stripes along rotated W_out!) */
+               uint8_t  lightweight_ipe; /* 0 = 48px full halo (240px net), 1 = 32px halo (272px net) */
+          --- a/src/QcomCamPipeline.c
+          +++ b/src/QcomCamPipeline.c
+          @@ -14,6 +14,61 @@
+            *   - ZERO CPU pixel computation!
+            */
+           #include "QcomCamPipeline.h"
+          +_Static_assert(QCOM_CAM_ACTIVE_STREAMS == 4 && QCOM_CAM_SENSOR_COUNT == 4, "sensor count");
+          +/* Rows follow the static mapping of sensor to stream. Counts survive stream teardown.
+          + * start ok/err, queue ok/err, IFE, IPE ok/err, zc IPE/direct, last IPE error, busy,
+          + * no target, submit err, H16 notified/aborted/send failed, with meta, missing job. */
+          +volatile uint32_t native_cam_lens[4][18];
+          +/* unarmed, same, IPE full, unmapped, deferred, released, slot shortage, CDM error,
+          + * RUP promotions, combined RUP + video, discarded hold, worker duplicate, armed, retried. */
+          +volatile uint32_t native_cam_flow[4][14];
+          +/* Successful submissions, claimed completions, close cancellations, max completion ms,
+          + * max age at backpressure, observations >=100ms, HFI header samples, CMD nonempty,
+          + * MSG nonempty, watchdog observed, input w/h, display w/h. No buffer contents. */
+          +volatile uint32_t native_cam_ipeq[4][14];
+          +static inline void ipeq_inc(uint32_t idx, unsigned field) {
+          +    __atomic_fetch_add(&native_cam_ipeq[idx][field], 1U, __ATOMIC_RELAXED);
+          +}
+          +static inline void ipeq_peak(uint32_t idx, unsigned field, uint64_t ms) {
+          +    volatile uint32_t *dst = &native_cam_ipeq[idx][field];
+          +    const uint32_t v = ms > 0xffffffffULL ? 0xffffffffU : (uint32_t)ms;
+          +    uint32_t old = __atomic_load_n(dst, __ATOMIC_RELAXED);
+          +    while (v > old && !__atomic_compare_exchange_n(dst, &old, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+          +}
+          +/* Called by the serialized worker only. Snapshot the shared firmware ring
+          + * indices without reading packets, writing indices, or acknowledging IRQs. */
+          +static void ipeq_pressure(QcomCamPipeline *p, uint32_t idx, const QcomCamStreamHwState *hw)
+          +{
+          +    if (!p->ops.qtimer_ticks) return;
+          +    const uint64_t now = p->ops.qtimer_ticks(p->ops.ctx);
+          +    uint64_t age = 0ULL;
+          +    for (uint32_t k=0; k<QCOM_CAM_IPE_INFLIGHT_SLOTS; ++k) {
+          +        if (__atomic_load_n(&hw->inflight_ipe_valid[k], __ATOMIC_ACQUIRE) != 1U ||
+          +            hw->inflight_ipe_is_bps_still[k]) continue;
+          +        const uint64_t t = hw->inflight_ipe_ticks[k];
+          +        if (t && now > t && now-t > age) age = now-t;
+          +    }
+          +    const uint64_t ms = age / (CSID780_QTIMER_FREQ_HZ / 1000ULL);
+          +    ipeq_peak(idx, 4U, ms);
+          +    if (ms < 100ULL) return;
+          +    ipeq_inc(idx, 5U);
+          +    if (!p->icp_ready || !p->icp.booted || !p->icp.mem.qtbl_va) return;
+          +    const volatile QcomCamHfiQHdr *cmd = &p->icp.mem.qtbl_va->qhdr[QCOM_CAM_HFI_Q_TYPE_CMD];
+          +    const volatile QcomCamHfiQHdr *msg = &p->icp.mem.qtbl_va->qhdr[QCOM_CAM_HFI_Q_TYPE_MSG];
+          +    const uint32_t cr=cmd->qhdr_read_idx, cw=cmd->qhdr_write_idx;
+          +    const uint32_t mr=msg->qhdr_read_idx, mw=msg->qhdr_write_idx;
+          +    if (cmd->qhdr_q_size != QCOM_CAM_HFI_Q0_CMD_DWORDS || msg->qhdr_q_size != QCOM_CAM_HFI_Q1_MSG_DWORDS ||
+          +        cr >= QCOM_CAM_HFI_Q0_CMD_DWORDS || cw >= QCOM_CAM_HFI_Q0_CMD_DWORDS ||
+          +        mr >= QCOM_CAM_HFI_Q1_MSG_DWORDS || mw >= QCOM_CAM_HFI_Q1_MSG_DWORDS) return;
+          +    ipeq_inc(idx, 6U);
+          +    if (cr != cw) ipeq_inc(idx, 7U);
+          +    if (mr != mw) ipeq_inc(idx, 8U);
+          +    if (__atomic_load_n(&p->icp.wdog_tripped,__ATOMIC_ACQUIRE)) ipeq_inc(idx, 9U);
+          +}
+          +static inline void flow_count(const QcomCamStreamState *s, unsigned k)
+          +{
+          +    __atomic_add_fetch(&native_cam_flow[(unsigned)s->sensor_id][k], 1U, __ATOMIC_RELAXED);
+          +}
+           #include "QcomCamGoldenReplay.h"
+           #include "QcomCamIpeIqTables.h"
+           #include <string.h>
+          @@ -182,6 +237,9 @@
+               }
+           
+               __atomic_add_fetch(&hw->ipe_frames, 1U, __ATOMIC_RELAXED);
+          +    __atomic_add_fetch(&native_cam_lens[stream_idx][err == QCOM_CAM_HFI_ERR_NONE ? 5 : 6], 1U, __ATOMIC_RELAXED);
+          +    if (err != QCOM_CAM_HFI_ERR_NONE)
+          +        __atomic_store_n(&native_cam_lens[stream_idx][9], err, __ATOMIC_RELAXED);
+               __atomic_add_fetch(&p->dbg_ipe_done_cnt, 1U, __ATOMIC_RELAXED);
+               __atomic_store_n(&p->dbg_ipe_done_err, err, __ATOMIC_RELAXED);
+               /* Claim slot exclusively (1 -> 2), copy payload BEFORE releasing slot (2 -> 0) so worker cannot stomp it! */
+          @@ -189,9 +247,14 @@
+               if (__atomic_compare_exchange_n(&hw->inflight_ipe_valid[slot_idx], &expected, 2U,
+                                               0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                   const uint8_t is_scratch = hw->inflight_ipe_scratch[slot_idx];
+          +        ipeq_inc(stream_idx, 1U);
+                   const QcomCamZeroCopyTarget tgt = hw->inflight_ipe[slot_idx];
+                   if (p->ops.qtimer_ticks && err == QCOM_CAM_HFI_ERR_NONE && hw->inflight_ipe_ticks[slot_idx] != 0ULL) {
+          -            const uint32_t dt = (uint32_t)(p->ops.qtimer_ticks(p->ops.ctx) - hw->inflight_ipe_ticks[slot_idx]);
+          +            const uint64_t now_ticks = p->ops.qtimer_ticks(p->ops.ctx);
+          +            const uint64_t start_ticks = hw->inflight_ipe_ticks[slot_idx];
+          +            if (now_ticks >= start_ticks)
+          +                ipeq_peak(stream_idx, 3U, (now_ticks - start_ticks) / (CSID780_QTIMER_FREQ_HZ / 1000ULL));
+          +            const uint32_t dt = (uint32_t)(now_ticks - start_ticks);
+                       __atomic_add_fetch(&p->dbg_ipe_time_cnt, 1U, __ATOMIC_RELAXED);
+                       __atomic_add_fetch(&p->dbg_ipe_time_sum, dt, __ATOMIC_RELAXED);
+                       if (dt > __atomic_load_n(&p->dbg_ipe_time_max, __ATOMIC_RELAXED)) {
+          @@ -204,6 +267,7 @@
+                   if (!is_scratch) {
+                       if (err == QCOM_CAM_HFI_ERR_NONE) {
+                           __atomic_add_fetch(&hw->zero_copy_done, 1U, __ATOMIC_RELAXED);
+          +                __atomic_add_fetch(&native_cam_lens[stream_idx][7], 1U, __ATOMIC_RELAXED);
+                       }
+                       (void)pipeline_done_push(p, stream_idx, &tgt,
+                                                (err == QCOM_CAM_HFI_ERR_NONE) ? 0 : -5);
+          @@ -2221,6 +2285,7 @@
+               scfg.video_width     = mo.video_out.width;
+               scfg.video_height    = mo.video_out.height;
+               scfg.out_format      = mo.disp_out.enabled ? mo.disp_out.format : QCOM_CAM_ICP_FMT_LINEAR_NV12;
+          +    scfg.video_format    = mo.video_out.enabled ? mo.video_out.format : 0U;
+               scfg.app_width       = mo.app_out.width;
+               scfg.app_height      = mo.app_out.height;
+               /* Official Xiaomi 13 Titan 780 topology: 3-pass (DS16 -> DS4 -> FULL) across all 4 cameras (R23/R26/R27). */
+          @@ -2535,6 +2600,11 @@
+                   return rc;
+               }
+           
+          +    ipeq_inc(idx, 0U);
+          +    __atomic_store_n(&native_cam_ipeq[idx][10], mo.input_full.width, __ATOMIC_RELAXED);
+          +    __atomic_store_n(&native_cam_ipeq[idx][11], mo.input_full.height, __ATOMIC_RELAXED);
+          +    __atomic_store_n(&native_cam_ipeq[idx][12], mo.disp_out.width, __ATOMIC_RELAXED);
+          +    __atomic_store_n(&native_cam_ipeq[idx][13], mo.disp_out.height, __ATOMIC_RELAXED);
+               if (tnr_en) {
+                   qcom_cam_ipe_tnr_ring_advance(&hw->tnr_ring);
+               }
+          @@ -3398,7 +3468,8 @@
+               hw->cdm_bank              = 0U;
+               hw->tp10_hw_slot          = 0U;
+               hw->tp10_open_mask        = 1U;
+          -    hw->tp10_ready_slot       = 0U;
+          +    hw->tp10_ready_slot       = QCOM_CAM_TP10_NONE;
+          +    hw->tp10_held             = 0U;
+               hw->tp10_armed_slot       = 0U;
+               hw->tp10_next_armed       = 0U;
+               hw->ife_next_armed        = 0U;
+          @@ -3823,6 +3894,8 @@
+                   hw->armed_ife_is_scratch = 1U;
+               }
+               hw->tp10_next_armed  = 0U;
+          +    hw->tp10_held        = 0U;
+          +    hw->tp10_ready_slot  = QCOM_CAM_TP10_NONE;
+               hw->tp10_submit_mask = 0U;
+               for (uint32_t k = 0U; k < 4U; k++) {
+                   uint8_t expected = 1U;
+          @@ -3830,6 +3903,7 @@
+                                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                       const uint8_t is_scratch = hw->inflight_ipe_scratch[k];
+                       const QcomCamZeroCopyTarget tgt = hw->inflight_ipe[k];
+          +            ipeq_inc(idx, 2U);
+                       hw->inflight_ipe_scratch[k]      = 0U;
+                       hw->inflight_ipe_is_bps_still[k] = 0U;
+                       __atomic_store_n(&hw->inflight_ipe_valid[k], 0U, __ATOMIC_RELEASE);
+          @@ -4146,7 +4220,30 @@
+                       if (iova >= hw->bufs.tp10_iova[k] && iova < hw->bufs.tp10_iova[k] + hw->bufs.tp10_slot_bytes) return k;
+                   }
+               }
+          -    return hw->tp10_hw_slot;
+          +    return QCOM_CAM_TP10_NONE;
+          +}
+          +
+          +static uint32_t pipeline_ipe_inflight_tp10_mask(const QcomCamStreamHwState *hw);
+          +
+          +/* Only the primary CSID path may hold a verified completion. Keep the previous
+          + * slot reserved until the new address is active and its notification is visible.
+          + * Combined RUP/BUF_DONE prefers a normal completion from this IRQ. */
+          +static void pipeline_retire_tp10(QcomCamStreamState *s, uint32_t slot, uint32_t direct)
+          +{
+          +    QcomCamStreamHwState *hw = &s->hw;
+          +    const uint32_t bit = 1U << slot;
+          +    const uint32_t age = hw->sof_id - hw->tp10_frame[slot];
+          +    const uint32_t taken = pipeline_ipe_inflight_tp10_mask(hw) |
+          +        __atomic_load_n(&hw->tp10_submit_mask, __ATOMIC_ACQUIRE);
+          +    if (!direct && age <= 2U && !(taken & bit) && slot != hw->tp10_hw_slot &&
+          +        !(__atomic_load_n(&hw->pending_events, __ATOMIC_ACQUIRE) & QCOM_CAM_HWEVT_IFE_VIDEO)) {
+          +        __atomic_store_n(&hw->tp10_ready_slot, slot, __ATOMIC_RELEASE);
+          +        __atomic_or_fetch(&hw->pending_events, QCOM_CAM_HWEVT_IFE_VIDEO, __ATOMIC_RELEASE);
+          +        flow_count(s, 5U);
+          +    } else {
+          +        flow_count(s, 10U);
+          +    }
+          +    if (!direct || hw->done_slot != slot) __atomic_and_fetch(&hw->tp10_open_mask, ~bit, __ATOMIC_ACQ_REL);
+           }
+           
+           static uint32_t pipeline_dispatch_ife_comp_done(QcomCamPipeline *p, QcomCamStreamState *s,
+          @@ -4159,14 +4256,24 @@
+                   __atomic_add_fetch(&p->ife_vid_cnt, 1U, __ATOMIC_RELAXED);
+                   if (hw->exec_path != QCOM_CAM_HW_PATH_B_IFE_DIR) {
+                       hw->ife_frames++;
+          +            __atomic_add_fetch(&native_cam_lens[(uint32_t)s->sensor_id][4], 1U, __ATOMIC_RELAXED);
+                       s->hw_frames++;
+                       /* The write master reports the address it finished, as cam_vfe_bus_ver3 checks with
+                        * last_consumed_addr. A slot the IFE still has as its newest address is not handed out. */
+          -            const uint32_t slot  = pipeline_consumed_tp10_slot(p, hw);
+          +            const uint32_t consumed = pipeline_consumed_tp10_slot(p, hw);
+          +            const int known = consumed != QCOM_CAM_TP10_NONE;
+          +            if (!known) flow_count(s, 3U);
+          +            /* Preserve the previous immediate path on a missing address. A
+          +             * guessed slot must never be saved for a future interrupt. */
+          +            const uint32_t slot = known ? consumed : hw->tp10_hw_slot;
+                       const uint32_t armed = __atomic_load_n(&hw->tp10_next_armed, __ATOMIC_ACQUIRE);
+                       hw->done_slot = slot;
+                       closed = 1U << slot;
+                       const uint32_t newest = (armed != 0U) ? hw->tp10_armed_slot : hw->tp10_hw_slot;
+          +            if (is_titan780_csid_bd && hw->tp10_held == slot + 1U) {
+          +                hw->tp10_held = 0U;
+          +                flow_count(s, 10U);
+          +            }
+                       if (newest != slot) {
+                           hw->tp10_sof[slot % QCOM_CAM_TP10_SOF_SLOTS] = hw->done_sof_qtimer;
+                           hw->tp10_frame[slot % QCOM_CAM_TP10_SOF_SLOTS] = hw->done_frame_id;
+          @@ -4175,7 +4282,21 @@
+                       } else {
+                           if (armed == 0U) hw->done_unarmed++;
+                           else             hw->done_same++;
+          -                hw->ipe_busy_drops++;
+          +                flow_count(s, armed ? 1U : 0U);
+          +                if (known && is_titan780_csid_bd && hw->exec_path == QCOM_CAM_HW_PATH_A_IFE_IPE &&
+          +                    hw->bufs.tp10_slots >= 3U && hw->bufs.tp10_slots <= QCOM_CAM_TP10_RING_SLOTS &&
+          +                    hw->done_sof_qtimer != 0ULL && hw->tp10_held == 0U &&
+          +                    !(pipeline_ipe_inflight_tp10_mask(hw) & closed) &&
+          +                    !(__atomic_load_n(&hw->tp10_submit_mask, __ATOMIC_ACQUIRE) & closed)) {
+          +                    hw->tp10_sof[slot]   = hw->done_sof_qtimer;
+          +                    hw->tp10_frame[slot] = hw->done_frame_id;
+          +                    hw->tp10_held = (uint8_t)(slot + 1U);
+          +                    closed = 0U;
+          +                    flow_count(s, 4U);
+          +                } else {
+          +                    hw->ipe_busy_drops++;
+          +                    __atomic_add_fetch(&native_cam_lens[(uint32_t)s->sensor_id][10], 1U, __ATOMIC_RELAXED);
+          +                }
+                       }
+                   }
+               }
+          @@ -4183,6 +4304,7 @@
+                   __atomic_add_fetch(&p->ife_disp_cnt, 1U, __ATOMIC_RELAXED);
+                   if (hw->exec_path != QCOM_CAM_HW_PATH_A_IFE_IPE) {
+                       hw->ife_frames++;
+          +            __atomic_add_fetch(&native_cam_lens[(uint32_t)s->sensor_id][4], 1U, __ATOMIC_RELAXED);
+                       s->hw_frames++;
+                       ev_bits |= QCOM_CAM_HWEVT_IFE_DISP;
+                   }
+          @@ -4276,6 +4398,8 @@
+                       if (out_stream_mask) *out_stream_mask |= (1U << i);
+                   }
+           
+          +        uint32_t retiring = QCOM_CAM_TP10_NONE;
+          +        uint32_t direct_video = 0U;
+                   /* RUP_DONE: the address written for the next frame is now the one in use, as
+                    * __cam_isp_ctx_reg_upd_in_applied_state moves a request to the active list. A frame without a new
+                    * address is not written and raises no BUF_DONE, so the next slot is armed from here on, and once
+          @@ -4283,7 +4407,17 @@
+                   if (is_pri && !is_lite && hw->exec_path == QCOM_CAM_HW_PATH_A_IFE_IPE &&
+                       (ev.ipp_rup_done || ev.ipp_epoch0)) {
+                       if (ev.ipp_rup_done && __atomic_load_n(&hw->tp10_next_armed, __ATOMIC_ACQUIRE) != 0U) {
+          -                hw->tp10_open_mask = (hw->tp10_open_mask & (1U << hw->tp10_hw_slot)) | (1U << hw->tp10_armed_slot);
+          +                const uint32_t old = hw->tp10_hw_slot;
+          +                flow_count(s, 8U);
+          +                if (ev.buf_done_status & (1U << IFE780_COMP_GRP_VIDEO_FULL)) flow_count(s, 9U);
+          +                if (hw->tp10_held == old + 1U && hw->tp10_armed_slot != old) {
+          +                    retiring = old;
+          +                    hw->tp10_held = 0U;
+          +                }
+          +                const uint32_t previous = __atomic_load_n(&hw->tp10_open_mask, __ATOMIC_ACQUIRE);
+          +                __atomic_store_n(&hw->tp10_open_mask,
+          +                    ((previous | (retiring != QCOM_CAM_TP10_NONE ? (1U << old) : 0U)) & (1U << old)) |
+          +                    (1U << hw->tp10_armed_slot), __ATOMIC_RELEASE);
+                           hw->tp10_hw_slot   = hw->tp10_armed_slot;
+                           __atomic_store_n(&hw->tp10_next_armed, 0U, __ATOMIC_RELEASE);
+                       }
+          @@ -4297,9 +4431,15 @@
+                       /* An IRQ that reports SOF and BUF_DONE together finishes the previous frame. */
+                       hw->done_sof_qtimer = ev.ipp_sof ? hw->prev_sof_qtimer : hw->last_sof_qtimer;
+                       hw->done_frame_id   = ev.ipp_sof ? (hw->sof_id - 1U) : hw->sof_id;
+          -            if (pipeline_dispatch_ife_comp_done(p, s, ev.buf_done_status & 0x0FFFU, 1) != 0U) {
+          +            const uint32_t bits = pipeline_dispatch_ife_comp_done(p, s, ev.buf_done_status & 0x0FFFU, 1);
+          +            direct_video = bits & QCOM_CAM_HWEVT_IFE_VIDEO;
+          +            if (bits != 0U) {
+                           if (out_stream_mask) *out_stream_mask |= (1U << i);
+                       }
+          +        }
+          +
+          +        if (retiring != QCOM_CAM_TP10_NONE) {
+          +            pipeline_retire_tp10(s, retiring, direct_video);
+                   }
+           
+                   if (is_pri && !is_lite && s->pd_active && (ev.buf_done_rdi_mask & 2U) != 0U) {
+          @@ -4330,6 +4470,7 @@
+           
+                   if (is_lite && (ev.buf_done_rdi_mask & 1U) != 0U) {
+                       hw->ife_frames++;
+          +            __atomic_add_fetch(&native_cam_lens[(uint32_t)s->sensor_id][4], 1U, __ATOMIC_RELAXED);
+                       s->hw_frames++;
+                       __atomic_or_fetch(&hw->pending_events, QCOM_CAM_HWEVT_STILL_REQ, __ATOMIC_RELEASE);
+                       if (out_stream_mask) *out_stream_mask |= (1U << i);
+          @@ -4504,13 +4645,14 @@
+                       hw->arm_pending++;
+                       /* The update takes effect at the next SOF. Two SOFs without RUP_DONE: send the command again. */
+                       if (hw->sof_steps - hw->arm_sof >= 2U) {
+          +                flow_count(s, 13U);
+                           hw->arm_sof = hw->sof_steps;
+                           qcom_cam_csid_rup_aup_ex(&p->ops, hw->route.primary.csid_region, 1, 0, 0U);
+                       }
+                   } else {
+                       const uint32_t open       = __atomic_load_n(&hw->tp10_open_mask, __ATOMIC_ACQUIRE);
+          -            const uint32_t seen       = ev | __atomic_load_n(&hw->pending_events, __ATOMIC_ACQUIRE);
+          -            const uint32_t ready_busy = ((seen & QCOM_CAM_HWEVT_IFE_VIDEO) != 0U) ? (1U << hw->tp10_ready_slot) : 0U;
+          +            const uint32_t ready = __atomic_load_n(&hw->tp10_ready_slot, __ATOMIC_ACQUIRE);
+          +            const uint32_t ready_busy = ready < hw->bufs.tp10_slots ? (1U << ready) : 0U;
+                       const uint32_t next_slot  = pipeline_pick_free_tp10_slot(hw, ready_busy | open);
+                       if (next_slot != QCOM_CAM_TP10_NONE) {
+                           hw->tp10_armed_slot = next_slot;
+          @@ -4519,6 +4661,7 @@
+                           hw->arm_sof = hw->sof_steps;
+                           pipeline_exposure_for_next_frame(p, idx);
+                           hw->arm_rc = pipeline_emit_and_submit_ife_cdm(p, idx, 0, NULL, next_slot);
+          +                flow_count(s, hw->arm_rc == 0 ? 12U : 7U);
+                           /* The second request is the first one with the steady bandwidth. */
+                           if (hw->arm_cnt == 2U) {
+                               hw->hf_steady = 1U;
+          @@ -4529,6 +4672,7 @@
+                           }
+                       } else {
+                           hw->arm_none++;
+          +                flow_count(s, 6U);
+                       }
+                   }
+                   work_done = 1;
+          @@ -4548,11 +4692,14 @@
+               /* 4. Path A (IFE VIDEO_FULL UBWC TP10 BUF_DONE -> ICA411 + IPE 680 -> pinned IOSurface(s)) */
+               if ((ev & QCOM_CAM_HWEVT_IFE_VIDEO) != 0U && hw->exec_path == QCOM_CAM_HW_PATH_A_IFE_IPE) {
+                   /* Reserve the newest finished slot; the ISR may finish another one meanwhile. */
+          -        uint32_t slot;
+          -        do {
+          -            slot = __atomic_load_n(&hw->tp10_ready_slot, __ATOMIC_ACQUIRE);
+          -            __atomic_store_n(&hw->tp10_submit_mask, 1U << slot, __ATOMIC_SEQ_CST);
+          -        } while (slot != __atomic_load_n(&hw->tp10_ready_slot, __ATOMIC_SEQ_CST));
+          +        /* The stream lock serializes workers. Claim once, including when a
+          +         * second IRQ replaced the mailbox before the first worker got here. */
+          +        const uint32_t slot = __atomic_exchange_n(&hw->tp10_ready_slot, QCOM_CAM_TP10_NONE, __ATOMIC_ACQ_REL);
+          +        if (slot >= hw->bufs.tp10_slots) {
+          +            flow_count(s, 11U);
+          +            goto video_finished;
+          +        }
+          +        __atomic_store_n(&hw->tp10_submit_mask, 1U << slot, __ATOMIC_RELEASE);
+           
+                   /* The IFE needs one slot to write and one armed, so the IPE gets the rest. A frame beyond that is
+                    * dropped here and its target stays queued for the next one. */
+          @@ -4561,17 +4708,24 @@
+                   const int busy = (uint32_t)__builtin_popcount(pipeline_ipe_inflight_tp10_mask(hw)) >= ipe_max;
+                   const uint32_t still = pipeline_still_index(hw, frame, busy);
+                   if (busy) {
+          +            flow_count(s, 2U);
+          +            ipeq_pressure(p, idx, hw);
+                       hw->ipe_busy_drops++;
+          +            __atomic_add_fetch(&native_cam_lens[(uint32_t)s->sensor_id][10], 1U, __ATOMIC_RELAXED);
+                   } else {
+                       QcomCamZeroCopyTarget tgt;
+                       const int have = (still != 0U && pipeline_pop_still_target(hw, &tgt)) || pipeline_pop_zc_target(hw, &tgt);
+                       if (!have) {
+                           hw->scratch_drops++;
+          +                __atomic_add_fetch(&native_cam_lens[idx][11], 1U, __ATOMIC_RELAXED);
+                       } else {
+                           hw->still_done += tgt.on_capture;
+                           const int ipe_rc = pipeline_submit_ipe_frame(p, idx, slot, &tgt, 0, QCOM_CAM_IPE_OP_RT, 0);
+                           __atomic_store_n(&p->dbg_ipe_sub_rc, (int32_t)ipe_rc, __ATOMIC_RELAXED);
+          -                if (ipe_rc != 0) (void)pipeline_done_push(p, idx, &tgt, -5);
+          +                if (ipe_rc != 0) {
+          +                    __atomic_add_fetch(&native_cam_lens[idx][12], 1U, __ATOMIC_RELAXED);
+          +                    (void)pipeline_done_push(p, idx, &tgt, -5);
+          +                }
+                       }
+                   }
+                   __atomic_store_n(&hw->tp10_submit_mask, 0U, __ATOMIC_RELEASE);
+          @@ -4579,9 +4733,11 @@
+               }
+           
+               /* 5. Path B (IFE DISPLAY_FULL WM[4..5] BUF_DONE -> direct Linear NV12 IOSurface complete!) */
+          +video_finished:
+               if ((ev & QCOM_CAM_HWEVT_IFE_DISP) != 0U && hw->exec_path == QCOM_CAM_HW_PATH_B_IFE_DIR) {
+                   if (!hw->active_ife_is_scratch) {
+                       __atomic_add_fetch(&hw->zero_copy_done, 1U, __ATOMIC_RELAXED);
+          +            __atomic_add_fetch(&native_cam_lens[idx][8], 1U, __ATOMIC_RELAXED);
+                       hw->active_ife_target.sof_qtimer = hw->done_sof_qtimer;
+                       (void)pipeline_done_push(p, idx, &hw->active_ife_target, 0);
+                   }
+          --- a/src/QcomCamIpeBps.c
+          +++ b/src/QcomCamIpeBps.c
+          @@ -1973,73 +1973,45 @@
+            * on 4000x3000->1920x1080, 4000x3000->2304x1650, and 1920x1440->1920x1080):
+            * - P1 (DS4): max_net=200, ov=18 (5 stripes for 1000 px).
+            * - P2 (Full): max_net=280, ov_l=28, ov_r=26 (iw <= 334 px <= 336 px line buffer). */
+          -static uint32_t compute_ipe_balanced_stripes(uint32_t width, uint32_t max_net, uint32_t ov_px,
+          -                                             QcomCamStripeSpan *out_spans, uint32_t max_spans)
+          -{
+          -    if (width == 0U) return 0U;
+          -    if (width <= QCOM_CAM_IPE680_LINE_BUF_PX) {
+          -        return compute_stripes_generic(width, QCOM_CAM_IPE680_LINE_BUF_PX, ov_px, 2U, out_spans, max_spans);
+          -    }
+          -    uint32_t n = (width + max_net - 1U) / max_net;
+          -    if (n < 2U) n = 2U;
+          -    for (; n <= max_spans; n++) {
+          -        const uint32_t raw_step = (width + n - 1U) / n;
+          -        const uint32_t step = (raw_step + 1U) & ~1U;
+          -        if (step <= max_net) break;
+          -    }
+          -    if (n > max_spans) return 0U;
+          -    if (!out_spans) return n;
+          -    uint32_t cur_x = 0U;
+          +/* Stripes of the DS4 and DS16 passes, from right to left (libipebpsstriping.so 0x32db0 with their format table): 336 columns less
+          + * 2 x 12 at the edges, outputs in units of 10 columns. */
+          +#define IPE_PASS_DS_NET_PX      310U
+          +#define IPE_PASS_DS_EDGE_PX     18U  /* 12 of the pass and 6 of its filters */
+          +#define IPE_PASS_DS_WM_EDGE_PX  12U
+          +#define IPE_PASS_DS_WM_ALIGN_PX 10U
+          +
+          +static uint32_t ipe_split_ds_pass(uint32_t width, QcomCamStripeSpan *spans, uint32_t max_spans)
+          +{
+          +    const uint32_t n = (width > QCOM_CAM_IPE680_LINE_BUF_PX) ? ((width + IPE_PASS_DS_NET_PX - 1U) / IPE_PASS_DS_NET_PX) : 1U;
+          +    if (width == 0U || n > max_spans) return 0U;
+          +    if (spans == NULL) return n;
+          +    uint32_t end = width;
+               for (uint32_t i = 0U; i < n; i++) {
+          -        const uint32_t rem = width - cur_x;
+          -        const uint32_t rem_s = n - i;
+          -        uint32_t ow = rem;
+          -        if (rem_s > 1U) {
+          -            uint32_t t = (((rem + rem_s - 1U) / rem_s) + 1U) & ~1U;
+          -            if (t > max_net) t = max_net;
+          -            if (t >= rem) t = rem - 2U;
+          -            ow = t;
+          -        }
+          -        const uint32_t out_first = cur_x;
+          -        const uint32_t out_last  = cur_x + ow - 1U;
+          -        const uint32_t ov_l      = (i == 0U) ? 0U : ((ov_px == 26U) ? 28U : ov_px);
+          -        const uint32_t ov_r      = (i + 1U == n) ? 0U : ((ov_px == 26U) ? 26U : ov_px);
+          -        const uint32_t in_first  = (out_first > ov_l) ? (out_first - ov_l) : 0U;
+          -        const uint32_t in_last   = (out_last + ov_r < width) ? (out_last + ov_r) : (width - 1U);
+          -        out_spans[i].in_first      = (uint16_t)in_first;
+          -        out_spans[i].in_last       = (uint16_t)in_last;
+          -        out_spans[i].out_first     = (uint16_t)out_first;
+          -        out_spans[i].out_last      = (uint16_t)out_last;
+          -        out_spans[i].left_overlap  = (uint16_t)(out_first - in_first);
+          -        out_spans[i].right_overlap = (uint16_t)(in_last - out_last);
+          -        out_spans[i].is_first      = (uint8_t)(i == 0U ? 1U : 0U);
+          -        out_spans[i].is_last       = (uint8_t)(i + 1U == n ? 1U : 0U);
+          -        out_spans[i].pad[0]        = 0U;
+          -        out_spans[i].pad[1]        = 0U;
+          -        cur_x += ow;
+          +        QcomCamStripeSpan *sp = &spans[i];
+          +        ipe_memzero(sp, sizeof(*sp));
+          +        sp->is_last  = (i == 0U) ? 1U : 0U;
+          +        sp->is_first = (i + 1U == n) ? 1U : 0U;
+          +        const uint32_t e = sp->is_last ? (width - 1U) : (end - 1U + IPE_PASS_DS_EDGE_PX);
+          +        uint32_t b = (uint32_t)(((uint64_t)width * (n - 1U - i)) / n), s = 0U;
+          +        if (sp->is_first) {
+          +            b = 0U;
+          +        } else {
+          +            const uint32_t wm = (b / IPE_PASS_DS_WM_ALIGN_PX) * IPE_PASS_DS_WM_ALIGN_PX;
+          +            b &= ~1U;
+          +            s = b - IPE_PASS_DS_EDGE_PX;
+          +            if (wm - IPE_PASS_DS_WM_EDGE_PX < s) s = wm - IPE_PASS_DS_WM_EDGE_PX;
+          +            if (e - s >= QCOM_CAM_IPE680_LINE_BUF_PX) s = (e - QCOM_CAM_IPE680_LINE_BUF_PX + 2U) & ~1U;
+          +            b = s + IPE_PASS_DS_EDGE_PX;
+          +        }
+          +        sp->in_first      = (uint16_t)s;
+          +        sp->in_last       = (uint16_t)e;
+          +        sp->out_first     = (uint16_t)b;
+          +        sp->out_last      = (uint16_t)(end - 1U);
+          +        sp->left_overlap  = (uint16_t)(b - s);
+          +        sp->right_overlap = (uint16_t)(e - sp->out_last);
+          +        end = b;
+               }
+               return n;
+          -}
+          -
+          -static uint32_t compute_ipe_p2_stripes(uint32_t width, QcomCamStripeSpan *out_spans, uint32_t max_spans)
+          -{
+          -    return compute_ipe_balanced_stripes(width, 280U, 26U, out_spans, max_spans);
+          -}
+          -
+          -uint32_t qcom_cam_ipe_compute_stripes(uint32_t width, uint32_t overlap_px,
+          -                                      int align16, QcomCamStripeSpan *out_spans, uint32_t max_spans)
+          -{
+          -    const uint32_t ov = (overlap_px == 0U) ? QCOM_CAM_IPE680_OVERLAP_FULL_PX : overlap_px;
+          -    return compute_stripes_generic(width, QCOM_CAM_IPE680_LINE_BUF_PX, ov,
+          -                                   align16 ? 16U : 2U, out_spans, max_spans);
+          -}
+          -
+          -uint32_t qcom_cam_bps_compute_stripes(uint32_t width, uint32_t overlap_px,
+          -                                      int align16, QcomCamStripeSpan *out_spans, uint32_t max_spans)
+          -{
+          -    const uint32_t ov = (overlap_px == 0U) ? QCOM_CAM_BPS680_OVERLAP_PX : overlap_px;
+          -    return compute_stripes_generic(width, QCOM_CAM_BPS680_LINE_BUF_PX, ov,
+          -                                   align16 ? 16U : 2U, out_spans, max_spans);
+           }
+           
+           static void fill_mnds_1d(QcomCamStripingMnds1d *m, uint32_t in_len, uint32_t out_len,
+          @@ -2066,6 +2038,383 @@
+               m->pixel_offset               = (uint16_t)stripe_in_first;
+               m->interp_reso                = 3U;
+               m->overlap                    = overlap;
+          +}
+          +
+          +/* ---- Split of the full pass: libipebpsstriping.so 0x32db0 (stripe count and loop), 0x32550 (targets), 0x53c60 and
+          + * 0x55690 (input columns of an output range), 0x590f0 (output columns of an input range). The outputs are cut out of
+          + * the input by their scalers, so that each keeps the aspect ratio of the scene. ---- */
+          +#define IPE_PASS_FULL_EDGE_PX    26U  /* columns lost on an inner stripe edge: 6 + 6 + 4 + 2 + 8 (0x5aad8..0x5ad08) */
+          +#define IPE_PASS_FULL_COUNT_PX   288U /* 336 - 2 x (6 + 18), the usable width for the stripe count (0x32ec8..0x32f08) */
+          +#define IPE_STRIPE_MIN_IN_PX     29   /* 0x57934 */
+          +#define IPE_STRIPE_MIN_OUT_PX    6    /* limits +0x1c0, +0x1c2 of the format table */
+          +
+          +typedef struct QcomCamIpeScaler {
+          +    uint32_t out_w, out_h;
+          +    uint32_t x, y, w, h;     /* centred part of the input with the aspect ratio of the output */
+          +    uint32_t step_x[2];      /* Q21 luma, chroma */
+          +    uint32_t step_y[2];
+          +    int32_t  align;          /* output columns: 6 for TP10, 2 for the other formats */
+          +} QcomCamIpeScaler;
+          +
+          +/* Luma scaler and crop of the display, video and application output in the striping structures; chroma is the next */
+          +static const uint8_t kIpeScalerIdx[3] QCOM_CAM_RO_DATA = {
+          +    QCOM_CAM_IPE_MNDS_IDX_DISP_Y, QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y, QCOM_CAM_IPE_MNDS_IDX_APP_Y };
+          +static const uint8_t kIpeScalerCrop[3] QCOM_CAM_RO_DATA = { 8U, 6U, 10U };
+          +
+          +typedef struct QcomCamIpeFullSplit {
+          +    uint32_t          win_x, win_w;                      /* input columns used by the outputs, in units of 8 */
+          +    uint32_t          win_y, win_h;                      /* and rows */
+          +    int               windowed;                          /* the outputs leave out a part of the input */
+          +    uint16_t          out[2][QCOM_CAM_IPE680_MAX_STRIPES][2]; /* output columns of each stripe, first and last */
+          +    QcomCamStripeSpan span[QCOM_CAM_IPE680_MAX_STRIPES]; /* from right to left */
+          +} QcomCamIpeFullSplit;
+          +
+          +static void ipe_scaler_init(QcomCamIpeScaler *s, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+          +                            uint32_t format)
+          +{
+          +    s->out_w = out_w;
+          +    s->out_h = out_h;
+          +    s->x = 0U; s->y = 0U; s->w = in_w; s->h = in_h;
+          +    const uint64_t a = (uint64_t)in_h * out_w, b = (uint64_t)in_w * out_h;
+          +    if (a < b) {
+          +        s->w = (uint32_t)((a + out_h - 1U) / out_h);
+          +        s->x = (uint32_t)((b - a) / (2U * (uint64_t)out_h));
+          +    } else if (a > b) {
+          +        s->h = (uint32_t)((b + out_w - 1U) / out_w);
+          +        s->y = (uint32_t)((a - b) / (2U * (uint64_t)out_w));
+          +    }
+          +    for (uint32_t c = 0U; c < 2U; c++) {
+          +        s->step_x[c] = (uint32_t)(((uint64_t)s->w << (21U + c)) / out_w);
+          +        s->step_y[c] = (uint32_t)(((uint64_t)s->h << (21U + c)) / out_h);
+          +    }
+          +    s->align = (format == QCOM_CAM_ICP_FMT_LINEAR_TP_10) ? 6 : 2;
+          +}
+          +
+          +/* Multiple of a at or below x; toward zero for the negative columns left of the crop (0x55c3c..0x55c5c). */
+          +static inline int32_t ipe_align_down(int32_t x, int32_t a)
+          +{
+          +    return (x >= 0) ? (x / a) * a : ((x - a + 1) / a) * a;
+          +}
+          +
+          +/* Fraction bits of the scaler positions: 3 up to a ratio of 16, one less for every doubling beyond. */
+          +static uint32_t ipe_scaler_reso(uint32_t step)
+          +{
+          +    uint32_t reso = 3U;
+          +    for (uint64_t lim = 16ULL << 21; reso > 0U && step > lim; lim <<= 1) reso--;
+          +    return reso;
+          +}
+          +
+          +/* First output column whose position is at or after input column x (0x2ecb0). */
+          +static int32_t ipe_scaler_first(uint32_t step, int32_t x)
+          +{
+          +    if (x < 0) return 0;
+          +    const uint32_t sh = ipe_scaler_reso(step);
+          +    const int64_t pos = (int64_t)x << sh;
+          +    int64_t k = ((int64_t)x << 21) / (int64_t)step;
+          +    if ((((k + 1) * (int64_t)step) >> (21U - sh)) <= pos) k++;
+          +    return (int32_t)(((k * (int64_t)step) >> (21U - sh)) == pos ? k : k + 1);
+          +}
+          +
+          +/* Last output column that input columns up to x can produce (0x59990..0x599f4). */
+          +static int32_t ipe_scaler_last(uint32_t step, int32_t x)
+          +{
+          +    if (x < 0) return -1;
+          +    const uint32_t sh = ipe_scaler_reso(step);
+          +    const int64_t n = (int64_t)x + 1;
+          +    const int64_t k = (n << 21) / (int64_t)step;
+          +    return (int32_t)(((((k + 1) * (int64_t)step) >> (21U - sh)) > (n << sh)) ? (k - 1) : k);
+          +}
+          +
+          +/* Input column needed by the end of output column o (0x53e00..0x53e38). */
+          +static int32_t ipe_scaler_in_last(uint32_t step, int32_t o)
+          +{
+          +    if (step == (1U << 21)) return o;
+          +    const uint32_t sh = ipe_scaler_reso(step);
+          +    const int64_t p = (int64_t)(o + 1) * step;
+          +    const int64_t q = p >> 21;
+          +    return (int32_t)(((q << sh) == (p >> (21U - sh))) ? (q - 1) : q);
+          +}
+          +
+          +static int32_t ipe_scaler_in_first(uint32_t step, int32_t o)
+          +{
+          +    return (int32_t)(((int64_t)o * step) >> 21);
+          +}
+          +
+          +/* Last input column of the stripe that ends at output column last[k] (0x53c60). */
+          +static int32_t ipe_split_in_last(const QcomCamIpeScaler *sc, uint32_t nsc, const int32_t *target, const int32_t *last,
+          +                                 int32_t win_x, int32_t win_w)
+          +{
+          +    int32_t e = 0;
+          +    for (uint32_t k = 0U; k < nsc; k++) {
+          +        if (last[k] < 0) continue;
+          +        const int32_t al = sc[k].align;
+          +        int32_t o = (last[k] - target[k] + 1 < IPE_STRIPE_MIN_OUT_PX) ? (target[k] + IPE_STRIPE_MIN_OUT_PX - 1) : last[k];
+          +        o = (o / al) * al + al - 1;
+          +        if (o > (int32_t)sc[k].out_w - 1) o = (int32_t)sc[k].out_w - 1;
+          +        const int32_t y = ipe_scaler_in_last(sc[k].step_x[0], o);
+          +        const int32_t c = ipe_scaler_in_last(sc[k].step_x[1], o / 2);
+          +        const int32_t x = ipe_align_down(((y > c) ? y : c) + (int32_t)sc[k].x - win_x, 2) + 1;
+          +        if (x > e) e = x;
+          +    }
+          +    if (e >= win_w) e = win_w - 1;
+          +    return ipe_align_down(ipe_align_down(e, 2) + 1 + 14, 2) + 1 + 12 + win_x;
+          +}
+          +
+          +/* First input column of the stripe that starts at output column target[k] (0x55690). */
+          +static int32_t ipe_split_in_first(const QcomCamIpeScaler *sc, uint32_t nsc, const int32_t *target, const int32_t *last,
+          +                                  int32_t win_x, int32_t in_w)
+          +{
+          +    int32_t s = in_w - 1;
+          +    for (uint32_t k = 0U; k < nsc; k++) {
+          +        if (last[k] < 0) continue;
+          +        const int32_t al = sc[k].align;
+          +        const int32_t narrow = (last[k] - target[k] + 1 < IPE_STRIPE_MIN_OUT_PX) ? 1 : 0;
+          +        int32_t e = narrow ? (target[k] + IPE_STRIPE_MIN_OUT_PX - 1) : last[k];
+          +        e = (e / al) * al + al - 1;
+          +        if (e > (int32_t)sc[k].out_w - 1) e = (int32_t)sc[k].out_w - 1;
+          +        int32_t o = (e + 1 - target[k] < IPE_STRIPE_MIN_OUT_PX) ? (e + 1 - IPE_STRIPE_MIN_OUT_PX) : target[k];
+          +        o = (o > 0) ? (o / al) * al : 0;
+          +        const int32_t y = ipe_scaler_in_first(sc[k].step_x[0], o);
+          +        const int32_t c = ipe_scaler_in_first(sc[k].step_x[1], o / 2);
+          +        const int32_t x = ipe_align_down(((y < c) ? y : c) + (int32_t)sc[k].x - win_x, 2);
+          +        if (x < s) s = x;
+          +    }
+          +    if (s < 0) s = 0;
+          +    s = ipe_align_down(s - 14, 2) - 12 + win_x;
+          +    return (s < in_w - 1) ? s : (in_w - 1);
+          +}
+          +
+          +/* Output columns of one stripe (0x5cac0, 0x60030): what the usable input columns a..b (relative to the window) give,
+          + * within the target and what is left. Returns 0 when the stripe has no column of this output. */
+          +static int ipe_split_out(const QcomCamIpeScaler *s, int32_t off, int32_t a, int32_t b, int32_t target, int32_t last,
+          +                         int32_t *out_first, int32_t *out_last)
+          +{
+          +    const int32_t al = s->align, ow = (int32_t)s->out_w, end = off + (int32_t)s->w - 1;
+          +    if (a < off) a += ((off - a) / 2) * 2;
+          +    if (b > end) b -= ((b - end) / 2) * 2;
+          +    int32_t y = ipe_scaler_first(s->step_x[0], a - off);
+          +    int32_t c = ipe_scaler_first(s->step_x[1], a - off) * 2;
+          +    int32_t first = (y > c) ? y : c;
+          +    first += first & 1;
+          +    y = ipe_scaler_last(s->step_x[0], b - off);
+          +    c = (ipe_scaler_last(s->step_x[1], b - off) * 2) | 1;
+          +    int32_t avail = (y < c) ? y : c;
+          +    avail += (avail & 1) - 1;
+          +    int32_t p = (first > target) ? first : target;
+          +    int32_t z = (avail < last) ? avail : last;
+          +    if (z <= p) return 0;
+          +    p = ((p + al - 1) / al) * al;
+          +    z = (ow - 1 > z) ? ((z + 1) / al) * al - 1 : ow - 1;
+          +    if (z - p + 1 < IPE_STRIPE_MIN_OUT_PX) {
+          +        int32_t e = ((p + IPE_STRIPE_MIN_OUT_PX - 1) / al) * al + al - 1;
+          +        if (e > avail) {
+          +            e = (ow - 1 <= avail) ? (ow - 1) : ((avail + 1) / al) * al - 1;
+          +            if (e - p + 1 < IPE_STRIPE_MIN_OUT_PX) {
+          +                p = ((e - (IPE_STRIPE_MIN_OUT_PX - 1)) / al) * al;
+          +                if (p < first) p = ((first + al - 1) / al) * al;
+          +            }
+          +        }
+          +        z = (e < ow - 1) ? e : (ow - 1);
+          +    }
+          +    *out_first = p;
+          +    *out_last  = z;
+          +    return 1;
+          +}
+          +
+          +/* The part of the input that holds every output, widened to units of 8. */
+          +static void ipe_split_window(uint32_t in_w, uint32_t in_h, const QcomCamIpeScaler *sc, uint32_t nsc, QcomCamIpeFullSplit *f)
+          +{
+          +    uint32_t x0 = in_w, x1 = 0U, y0 = in_h, y1 = 0U;
+          +    for (uint32_t k = 0U; k < nsc; k++) {
+          +        if (sc[k].x < x0) x0 = sc[k].x;
+          +        if (sc[k].y < y0) y0 = sc[k].y;
+          +        if (sc[k].x + sc[k].w > x1) x1 = sc[k].x + sc[k].w;
+          +        if (sc[k].y + sc[k].h > y1) y1 = sc[k].y + sc[k].h;
+          +    }
+          +    f->windowed = (x0 != 0U || y0 != 0U || x1 != in_w || y1 != in_h) ? 1 : 0;
+          +    x1 = (x1 + 7U) & ~7U;
+          +    y1 = (y1 + 7U) & ~7U;
+          +    f->win_x = x0 & ~7U;
+          +    f->win_y = y0 & ~7U;
+          +    f->win_w = ((x1 < in_w) ? x1 : in_w) - f->win_x;
+          +    f->win_h = ((y1 < in_h) ? y1 : in_h) - f->win_y;
+          +}
+          +
+          +/* One direction of an output scaler, luma and chroma: output positions first..last out of the pixels a..b, both relative
+          + * to the window; off is the start of the crop in the window (0x58610). */
+          +static void ipe_fill_scaler_1d(QcomCamStripingMnds1d *y, QcomCamStripingMnds1d *c, QcomCamStripingCrc1d *crop_y,
+          +                               QcomCamStripingCrc1d *crop_c, const uint32_t step[2], int32_t off, int32_t a,
+          +                               int32_t first, int32_t last)
+          +{
+          +    for (uint32_t i = 0U; i < 2U; i++) {
+          +        QcomCamStripingMnds1d *m = i ? c : y;
+          +        const int32_t o0 = first >> i, o1 = last >> i;
+          +        const int32_t p0 = ipe_scaler_in_first(step[i], o0) + off;
+          +        const int32_t p1 = ipe_scaler_in_last(step[i], o1) + off;
+          +        const int32_t i0 = a + ipe_align_down(p0 - a, 2);
+          +        const int32_t i1 = a + ipe_align_down(p1 - a, 2) + 1;
+          +        const int32_t drop = (p0 > i0) ? 1 : 0;
+          +        ipe_memzero(m, sizeof(*m));
+          +        m->cropParams.enable   = 1;
+          +        m->cropParams.firstOut = (int16_t)(i0 - a);
+          +        m->cropParams.lastOut  = (int16_t)(i1 - a);
+          +        m->phase_init          = (int32_t)((int64_t)(o0 - drop) * step[i] - (int64_t)(i0 - off) * (1LL << 21));
+          +        m->phase_step          = step[i];
+          +        m->en                  = (step[i] != (1U << 21)) ? 1U : 0U;
+          +        m->input_l             = (uint16_t)(i1 - i0 + 1);
+          +        m->output_l            = (uint16_t)(o1 - o0 + drop + 1);
+          +        m->interp_reso         = (uint16_t)ipe_scaler_reso(step[i]);
+          +        /* The extra first position is dropped by the luma scaler and cut off behind the chroma scaler */
+          +        QcomCamStripingCrc1d *crop = i ? crop_c : crop_y;
+          +        crop->enable = 1;
+          +        if (i == 0U) {
+          +            m->drop_first_output = drop;
+          +            crop->firstOut = 0;
+          +            crop->lastOut  = (int16_t)(o1 - o0);
+          +        } else {
+          +            crop->firstOut = (int16_t)drop;
+          +            crop->lastOut  = (int16_t)(o1 - o0 + drop);
+          +        }
+          +    }
+          +}
+          +
+          +/* The same for a scaler without output columns or rows in this stripe or pass. */
+          +static void ipe_fill_unscaled_1d(QcomCamStripingMnds1d *y, QcomCamStripingMnds1d *c, QcomCamStripingCrc1d *crop_y,
+          +                                 QcomCamStripingCrc1d *crop_c, uint32_t len)
+          +{
+          +    fill_mnds_1d(y, len, len, 0U, 0U, len, 0U);
+          +    fill_mnds_1d(c, len, len, 0U, 0U, len, 0U);
+          +    crop_y->enable = 1; crop_y->firstOut = 0; crop_y->lastOut = (int16_t)(len - 1U);
+          +    crop_c->enable = 1; crop_c->firstOut = 0; crop_c->lastOut = (int16_t)((len >> 1) - 1U);
+          +}
+          +
+          +/* Start of the dithering sequence at a pixel: 30-bit multiplicative generator, one step per two pixels
+          + * (0x36ae8..0x36d38), seed 25. */
+          +static uint32_t ipe_dither_seed(uint32_t x, uint32_t y)
+          +{
+          +    uint32_t s = 25U;
+          +    uint32_t mul[2] = { 0x0E858601U, 0x2E523085U };
+          +    uint32_t n[2]   = { y / 2U, x / 2U };
+          +    for (uint32_t i = 0U; i < 2U; i++) {
+          +        for (; n[i] != 0U; n[i] >>= 1) {
+          +            if ((n[i] & 1U) != 0U) s = (s * mul[i]) & 0x3FFFFFFFU;
+          +            mul[i] = (mul[i] * mul[i]) & 0x3FFFFFFFU;
+          +        }
+          +    }
+          +    return s;
+          +}
+          +
+          +/* Stripes of the full pass, from right to left. Returns their number, 0 when the outputs cannot be covered. */
+          +static uint32_t ipe_split_full_pass(uint32_t in_w, const QcomCamIpeScaler *sc, uint32_t nsc, QcomCamIpeFullSplit *f)
+          +{
+          +    const int32_t lim = (int32_t)QCOM_CAM_IPE680_LINE_BUF_PX;
+          +    uint32_t x0 = in_w, x1 = 0U;
+          +    for (uint32_t k = 0U; k < nsc; k++) {
+          +        if (sc[k].x < x0) x0 = sc[k].x;
+          +        if (sc[k].x + sc[k].w > x1) x1 = sc[k].x + sc[k].w;
+          +    }
+          +    const int32_t win_x = (int32_t)f->win_x, win_w = (int32_t)f->win_w, right = win_x + win_w - 1;
+          +
+          +    const uint64_t usable = (f->win_w > QCOM_CAM_IPE680_LINE_BUF_PX) ? IPE_PASS_FULL_COUNT_PX : QCOM_CAM_IPE680_LINE_BUF_PX;
+          +    uint32_t n = 1U;
+          +    for (uint32_t k = 0U; k < nsc; k++) {
+          +        const uint64_t step  = sc[k].step_x[0], al = (uint64_t)sc[k].align;
+          +        const uint64_t total = (step + ((uint64_t)f->win_w << 21) - 1U) / step;
+          +        const uint64_t per   = (((usable << 21) / step) / al) * al;
+          +        if (per == 0U) return 0U;
+          +        const uint64_t m = (total + per - 1U) / per;
+          +        if (m > n) n = (uint32_t)((m < QCOM_CAM_IPE680_MAX_STRIPES) ? m : QCOM_CAM_IPE680_MAX_STRIPES);
+          +    }
+          +
+          +    /* One more stripe whenever the outputs are not covered (0x33d3c..0x33d88) */
+          +    for (; n <= QCOM_CAM_IPE680_MAX_STRIPES; n++) {
+          +        int32_t last[2] = { 0, 0 };
+          +        for (uint32_t k = 0U; k < nsc; k++) last[k] = (int32_t)sc[k].out_w - 1;
+          +        for (uint32_t i = 0U; i < n; i++) {
+          +            int32_t target[2] = { 0, 0 };
+          +            for (uint32_t k = 0U; k < nsc && i + 1U < n; k++) {
+          +                const int32_t al  = sc[k].align;
+          +                const int64_t pos = (int64_t)x1 - (int64_t)(((uint64_t)(x1 - x0) * (i + 1U) + n - 1U) / n) - (int64_t)sc[k].x;
+          +                int32_t t = (int32_t)(pos * (int64_t)sc[k].out_w / (int64_t)sc[k].w);
+          +                t = (t > 0) ? (t / al) * al : 0;
+          +                if (t > 0 && t < IPE_STRIPE_MIN_OUT_PX) t = (IPE_STRIPE_MIN_OUT_PX / al) * al;
+          +                target[k] = t;
+          +            }
+          +            int32_t e = ipe_split_in_last(sc, nsc, target, last, win_x, win_w);
+          +            int32_t s = ipe_align_down(ipe_split_in_first(sc, nsc, target, last, win_x, (int32_t)in_w), 2);
+          +            e = ipe_align_down(e + 2, 2) - 1;
+          +            if (e - s >= lim) s = ipe_align_down(e - lim + 2, 2);
+          +            if (e - s + 1 <= IPE_STRIPE_MIN_IN_PX) {
+          +                e = ipe_align_down(s + IPE_STRIPE_MIN_IN_PX + 2, 2) - 1;
+          +                if (e > right) e = right;
+          +                if (s > e - IPE_STRIPE_MIN_IN_PX) s = e - IPE_STRIPE_MIN_IN_PX;
+          +                s = ipe_align_down(s, 2);
+          +            }
+          +            const uint8_t is_last = (e >= right) ? 1U : 0U;
+          +            if (is_last) {
+          +                s = ipe_split_in_first(sc, nsc, target, last, win_x, (int32_t)in_w);
+          +                if (s > right - IPE_STRIPE_MIN_IN_PX) s = right - IPE_STRIPE_MIN_IN_PX;
+          +                if (s < win_x) s = win_x;
+          +                s = ipe_align_down(s, 2);
+          +                e = right;
+          +                if (e - s >= lim) s = ipe_align_down(e - lim + 2, 2);
+          +            }
+          +            const uint8_t is_first = (s <= win_x) ? 1U : 0U;
+          +            if (is_first) {
+          +                e = ipe_split_in_last(sc, nsc, target, last, win_x, win_w);
+          +                if (e < win_x + IPE_STRIPE_MIN_IN_PX) e = win_x + IPE_STRIPE_MIN_IN_PX;
+          +                e = ipe_align_down(e + 2, 2) - 1;
+          +                if (e > right) e = right;
+          +                s = win_x;
+          +                if (e - s >= lim) {
+          +                    e = ipe_align_down(s + lim - 2, 2) - 1;
+          +                    if (e > right) e = right;
+          +                }
+          +            }
+          +
+          +            QcomCamStripeSpan *sp = &f->span[i];
+          +            ipe_memzero(sp, sizeof(*sp));
+          +            const int32_t a = s + (is_first ? 0 : (int32_t)IPE_PASS_FULL_EDGE_PX);
+          +            const int32_t b = e - (is_last ? 0 : (int32_t)IPE_PASS_FULL_EDGE_PX);
+          +            sp->in_first      = (uint16_t)s;
+          +            sp->in_last       = (uint16_t)e;
+          +            sp->out_first     = (uint16_t)a;
+          +            sp->out_last      = (uint16_t)b;
+          +            sp->left_overlap  = (uint16_t)(a - s);
+          +            sp->right_overlap = (uint16_t)(e - b);
+          +            sp->is_first      = is_first;
+          +            sp->is_last       = is_last;
+          +
+          +            int open = 0;
+          +            for (uint32_t k = 0U; k < nsc; k++) {
+          +                int32_t p = 0, z = 0;
+          +                if (ipe_split_out(&sc[k], (int32_t)sc[k].x - win_x, a - win_x, b - win_x, target[k], last[k], &p, &z)) {
+          +                    last[k] = p - 1;
+          +                }
+          +                f->out[k][i][0] = (uint16_t)p;
+          +                f->out[k][i][1] = (uint16_t)z;
+          +                if (last[k] > 0) open = 1;
+          +            }
+          +            if (!open) return i + 1U;
+          +        }
+          +    }
+          +    return 0U;
+          +}
+          +
+          +uint32_t qcom_cam_ipe_compute_stripes(uint32_t width, uint32_t overlap_px,
+          +                                      int align16, QcomCamStripeSpan *out_spans, uint32_t max_spans)
+          +{
+          +    const uint32_t ov = (overlap_px == 0U) ? QCOM_CAM_IPE680_OVERLAP_FULL_PX : overlap_px;
+          +    return compute_stripes_generic(width, QCOM_CAM_IPE680_LINE_BUF_PX, ov,
+          +                                   align16 ? 16U : 2U, out_spans, max_spans);
+          +}
+          +
+          +uint32_t qcom_cam_bps_compute_stripes(uint32_t width, uint32_t overlap_px,
+          +                                      int align16, QcomCamStripeSpan *out_spans, uint32_t max_spans)
+          +{
+          +    const uint32_t ov = (overlap_px == 0U) ? QCOM_CAM_BPS680_OVERLAP_PX : overlap_px;
+          +    return compute_stripes_generic(width, QCOM_CAM_BPS680_LINE_BUF_PX, ov,
+          +                                   align16 ? 16U : 2U, out_spans, max_spans);
+           }
+           
+           static void calc_scaled_stripe_span(const QcomCamStripeSpan *sp, uint32_t pw, uint32_t out_w,
+          @@ -2217,6 +2566,8 @@
+                   return ipe_unpack_still_stripes(cfg, t, out_buf, cap_bytes, out_total_bytes, out_full_stripes);
+               }
+           
+          +    if (cfg->num_passes == 3U && (cfg->video_width > cfg->in_width || cfg->video_height > cfg->in_height)) return -4;
+          +
+               const uint32_t passes = (cfg->num_passes == 3U) ? 3U : ((cfg->num_passes == 4U) ? 4U : 1U);
+               const uint32_t *divs  = (passes == 3U) ? kIpePassDivs3 : kIpePassDivs;
+               const uint32_t full_pass_idx = (passes == 3U) ? 2U : 0U;
+          @@ -2230,17 +2581,38 @@
+                                           ? (cfg->out_height ? cfg->out_height : cfg->in_width)
+                                           : (cfg->out_height ? cfg->out_height : cfg->in_height);
+           
+          +    const uint32_t vid_fmt = cfg->video_format ? cfg->video_format : cfg->out_format;
+          +
+          +    /* Three passes: the split and the scaler settings of the official library */
+          +    const int official = (passes == 3U) ? 1 : 0;
+          +    QcomCamIpeScaler    sc[2];
+          +    uint32_t            nsc = 0U;
+          +    QcomCamIpeFullSplit split;
+          +    QcomCamStripeSpan  *spans = split.span;
+          +    ipe_memzero(sc, sizeof(sc));
+          +    ipe_scaler_init(&sc[0], full_w, full_h, cfg->disp_width ? cfg->disp_width : full_w,
+          +                    cfg->disp_height ? cfg->disp_height : full_h, cfg->out_format);
+          +    nsc = 1U;
+          +    if (cfg->video_width != 0U && cfg->video_height != 0U) {
+          +        ipe_scaler_init(&sc[1], full_w, full_h, cfg->video_width, cfg->video_height, vid_fmt);
+          +        nsc = 2U;
+          +    }
+          +    ipe_split_window(full_w, full_h, sc, nsc, &split);
+          +    if (!official) {
+          +        split.win_x = 0U; split.win_y = 0U; split.win_w = full_w; split.win_h = full_h; split.windowed = 0;
+          +    }
+          +    const uint32_t wx = split.win_x, wy = split.win_y, ww = split.win_w, wh = split.win_h;
+          +    const int windowed = split.windowed;
+          +
+               uint32_t pass_stripes[4] = { 0U, 0U, 0U, 0U };
+               uint32_t total_stripes   = 0U;
+               for (uint32_t p = 0U; p < passes; p++) {
+                   const uint32_t pw = (full_w / divs[p] > 2U) ? (full_w / divs[p]) : 2U;
+          -        /* Live Xiaomi 13 R23 3-pass (verified 10/10 stripes & live-proven done_err=0!):
+          -         * P1 (DS4) requires 18 px overlap per side (in=[222,479]/[0,257], iw=258); 16 px hangs IPE0 0xa0007! */
+          -        const uint32_t p_ov = (p == full_pass_idx) ? ov_px : ((passes == 3U && p == 1U) ? 18U : 16U);
+          -        const uint32_t ns = (passes == 3U && !cfg->ubwc_output && p == full_pass_idx)
+          -                                ? compute_ipe_p2_stripes(pw, NULL, QCOM_CAM_IPE680_MAX_STRIPES)
+          -                                : (passes == 3U && !cfg->ubwc_output && p == 1U)
+          -                                      ? compute_ipe_balanced_stripes(pw, 200U, p_ov, NULL, QCOM_CAM_IPE680_MAX_STRIPES)
+          +        const uint32_t p_ov = (p == full_pass_idx) ? ov_px : 16U;
+          +        const uint32_t ns = (official && p == full_pass_idx)
+          +                                ? ipe_split_full_pass(pw, sc, nsc, &split)
+          +                                : official
+          +                                      ? ipe_split_ds_pass(pw, NULL, QCOM_CAM_IPE680_MAX_STRIPES)
+                                                 : qcom_cam_ipe_compute_stripes(pw, p_ov,
+                                                                                cfg->ubwc_output ? 1 : 0, NULL, 0U);
+                   if (ns == 0U || ns > QCOM_CAM_IPE680_MAX_STRIPES) return -2;
+          @@ -2264,7 +2636,7 @@
+               mf->recalculate    = 1U;
+               /* Live Xiaomi 13 M14 MFFMT (0x000..0x035): formats = [20, 20, 0..0, 10, 10, 0..0]. */
+               const uint32_t out_fmt = cfg->out_format ? cfg->out_format : QCOM_CAM_ICP_FMT_LINEAR_NV12;
+          -    mf->formats[0U]  = (int16_t)out_fmt;
+          +    mf->formats[0U]  = (int16_t)((official && nsc < 2U) ? 0U : (vid_fmt ? vid_fmt : out_fmt));
+               mf->formats[1U]  = (int16_t)out_fmt;
+               mf->formats[19U] = 10;
+               mf->formats[20U] = 10;
+          @@ -2274,58 +2646,47 @@
+               mf->frame.numPassesUsed = passes;
+               mf->stripingOutSize     = total_bytes;
+               if (passes == 3U) {
+          -        /* R22/M14/M19 MFT (mf->ispConfig +0x2fa4): pyramid dimensions, scale ratios & output trailer */
+          +        /* mf->ispConfig (+0x2fa4): sizes and windows of the four pyramid levels, the outputs and their scalers */
+                   uint32_t *ic = (uint32_t *)(void *)mf->ispConfig;
+          -        const uint32_t w4 = full_w / 4U, h4 = (((full_h + 3U) / 4U) + 1U) & ~1U;
+          -        const uint32_t w16 = full_w / 16U, h16 = (((full_h + 15U) / 16U) + 1U) & ~1U;
+          -        /* R22/M14 (1440->0x18) & M19 (480->0x08): round up ceil(dim/64) to even */
+          -        const uint32_t w64 = (((full_w + 63U) / 64U) + 1U) & ~1U;
+          -        const uint32_t h64 = (((full_h + 63U) / 64U) + 1U) & ~1U;
+          -        const uint32_t dw = (cfg->disp_width  > 0U) ? cfg->disp_width  : full_w;
+          -        const uint32_t dh = (cfg->disp_height > 0U) ? cfg->disp_height : full_h;
+          -        const uint32_t vw = (cfg->video_width  > 0U) ? cfg->video_width  : full_w;
+          -        const uint32_t vh = (cfg->video_height > 0U) ? cfg->video_height : full_h;
+          -        ic[(0x0008U - 4U) / 4U] = 8U;
+          -        ic[(0x000CU - 4U) / 4U] = 8U;
+          -        ic[(0x0028U - 4U) / 4U] = full_w;  ic[(0x002CU - 4U) / 4U] = full_h;
+          -        ic[(0x0038U - 4U) / 4U] = full_w;  ic[(0x003CU - 4U) / 4U] = full_h;
+          -        ic[(0x0040U - 4U) / 4U] = full_w;  ic[(0x0044U - 4U) / 4U] = full_h;
+          -        ic[(0x0050U - 4U) / 4U] = full_w;  ic[(0x0054U - 4U) / 4U] = full_h;
+          -        ic[(0x0058U - 4U) / 4U] = full_w << 16; ic[(0x005CU - 4U) / 4U] = full_h << 16;
+          -        ic[(0x0068U - 4U) / 4U] = full_w << 16; ic[(0x006CU - 4U) / 4U] = full_h << 16;
+          -        ic[(0x0070U - 4U) / 4U] = w4 << 16;     ic[(0x0074U - 4U) / 4U] = h4 << 16;
+          -        ic[(0x0080U - 4U) / 4U] = w4 << 16;     ic[(0x0084U - 4U) / 4U] = h4 << 16;
+          -        ic[(0x0088U - 4U) / 4U] = w16 << 16;    ic[(0x008CU - 4U) / 4U] = h16 << 16;
+          -        ic[(0x0098U - 4U) / 4U] = w16 << 16;    ic[(0x009CU - 4U) / 4U] = h16 << 16;
+          -        ic[(0x00A0U - 4U) / 4U] = w64 << 16;    ic[(0x00A4U - 4U) / 4U] = h64 << 16;
+          -        ic[(0x00B0U - 4U) / 4U] = w64 << 16;    ic[(0x00B4U - 4U) / 4U] = h64 << 16;
+          -        ic[(0x00B8U - 4U) / 4U] = full_w << 16; ic[(0x00BCU - 4U) / 4U] = full_h << 16;
+          -        ic[(0x00C8U - 4U) / 4U] = full_w << 16; ic[(0x00CCU - 4U) / 4U] = full_h << 16;
+          -        ic[(0x00D0U - 4U) / 4U] = w4 << 16;     ic[(0x00D4U - 4U) / 4U] = h4 << 16;
+          -        ic[(0x00E0U - 4U) / 4U] = w4 << 16;     ic[(0x00E4U - 4U) / 4U] = h4 << 16;
+          -        ic[(0x00E8U - 4U) / 4U] = w16 << 16;    ic[(0x00ECU - 4U) / 4U] = h16 << 16;
+          -        ic[(0x00F8U - 4U) / 4U] = w16 << 16;    ic[(0x00FCU - 4U) / 4U] = h16 << 16;
+          -        ic[(0x0100U - 4U) / 4U] = w64 << 16;    ic[(0x0104U - 4U) / 4U] = h64 << 16;
+          -        ic[(0x0110U - 4U) / 4U] = w64 << 16;    ic[(0x0114U - 4U) / 4U] = h64 << 16;
+          -        ic[(0x0118U - 4U) / 4U] = full_w;  ic[(0x011CU - 4U) / 4U] = full_h;
+          -        ic[(0x0128U - 4U) / 4U] = full_w;  ic[(0x012CU - 4U) / 4U] = full_h;
+          -        ic[(0x0130U - 4U) / 4U] = full_w;  ic[(0x0134U - 4U) / 4U] = full_h;
+          -        ic[(0x0140U - 4U) / 4U] = full_w;  ic[(0x0144U - 4U) / 4U] = full_h;
+          -        ic[(0x0160U - 4U) / 4U] = full_w;  ic[(0x0164U - 4U) / 4U] = full_h;
+          -        ic[(0x0170U - 4U) / 4U] = full_w;  ic[(0x0174U - 4U) / 4U] = full_h;
+          -        ic[(0x0178U - 4U) / 4U] = full_w;  ic[(0x017CU - 4U) / 4U] = full_h;
+          -        ic[(0x0188U - 4U) / 4U] = full_w;  ic[(0x018CU - 4U) / 4U] = full_h;
+          -        /* M14 (+0x3214..+0x3234): VIDEO/DISP Q21 scale ratios & interp_reso=3 (M19 1:1=0x00200000, M14 6x=0x00c00000) */
+          -        ic[(0x0270U - 4U) / 4U] = (cfg->video_width > 0U && cfg->video_height > 0U) ? 1U : 0U;
+          -        ic[(0x0274U - 4U) / 4U] = (uint32_t)(((uint64_t)full_w << 21) / (uint64_t)vw);
+          -        ic[(0x0278U - 4U) / 4U] = (uint32_t)(((uint64_t)full_h << 21) / (uint64_t)vh);
+          -        ic[(0x027CU - 4U) / 4U] = 3U;
+          -        ic[(0x0280U - 4U) / 4U] = 3U;
+          -        ic[(0x0284U - 4U) / 4U] = (cfg->disp_width > 0U && cfg->disp_height > 0U) ? 1U : 0U;
+          -        ic[(0x0288U - 4U) / 4U] = (uint32_t)(((uint64_t)full_w << 21) / (uint64_t)dw);
+          -        ic[(0x028CU - 4U) / 4U] = (uint32_t)(((uint64_t)full_h << 21) / (uint64_t)dh);
+          -        ic[(0x0290U - 4U) / 4U] = 3U;
+          -        ic[(0x0294U - 4U) / 4U] = 3U;
+          +        ic[0x000U / 4U] = windowed ? 0x0101U : 0U;
+          +        ic[0x004U / 4U] = 8U;
+          +        ic[0x008U / 4U] = 8U;
+          +        ic[0x024U / 4U] = full_w; ic[0x028U / 4U] = full_h;
+          +        ic[0x02CU / 4U] = wx;     ic[0x030U / 4U] = wy;     ic[0x034U / 4U] = ww; ic[0x038U / 4U] = wh;
+          +        ic[0x03CU / 4U] = full_w; ic[0x040U / 4U] = full_h;
+          +        ic[0x044U / 4U] = wx;     ic[0x048U / 4U] = wy;     ic[0x04CU / 4U] = ww; ic[0x050U / 4U] = wh;
+          +        /* Q16; every level is a quarter of the one above, the sizes of whole levels and windows rounded up to even */
+          +        uint32_t lx = wx << 16, ly = wy << 16;
+          +        uint32_t lf[2] = { full_w, full_h }, lwin[2] = { ww, wh };
+          +        for (uint32_t l = 0U; l < 4U; l++) {
+          +            for (uint32_t k = 0U; k < 2U; k++) {
+          +                uint32_t *q = &ic[(0x054U + l * 0x18U + k * 0x60U) / 4U];
+          +                q[0] = (lwin[0] != lf[0]) ? ((full_w << 16) >> (2U * l)) : (lf[0] << 16);
+          +                q[1] = (lwin[1] != lf[1]) ? ((full_h << 16) >> (2U * l)) : (lf[1] << 16);
+          +                q[2] = lx;            q[3] = ly;
+          +                q[4] = lwin[0] << 16; q[5] = lwin[1] << 16;
+          +            }
+          +            lx /= 4U; ly /= 4U;
+          +            for (uint32_t k = 0U; k < 2U; k++) {
+          +                lf[k]   = (((lf[k] + 3U) / 4U) + 1U) & ~1U;
+          +                lwin[k] = (((lwin[k] + 3U) / 4U) + 1U) & ~1U;
+          +            }
+          +        }
+          +        for (uint32_t k = 0U; k < 2U; k++) {
+          +            uint32_t *q = &ic[(0x114U + k * 0x48U) / 4U];
+          +            if (nsc > 1U) {
+          +                q[0] = full_w; q[1] = full_h; q[2] = sc[1].x; q[3] = sc[1].y; q[4] = sc[1].w; q[5] = sc[1].h;
+          +            }
+          +            q[6] = full_w; q[7] = full_h; q[8] = sc[0].x; q[9] = sc[0].y; q[10] = sc[0].w; q[11] = sc[0].h;
+          +        }
+          +        for (uint32_t k = 0U; k < nsc; k++) {
+          +            uint32_t *q = &ic[((k == 0U) ? 0x280U : 0x26CU) / 4U];
+          +            q[0] = (sc[k].step_x[0] != (1U << 21) || sc[k].step_y[0] != (1U << 21)) ? 1U : 0U;
+          +            q[1] = sc[k].step_x[0];
+          +            q[2] = sc[k].step_y[0];
+          +            q[3] = ipe_scaler_reso(sc[k].step_x[0]);
+          +            q[4] = ipe_scaler_reso(sc[k].step_y[0]);
+          +        }
+                   /* M14 (+0x324c): hdr_bytes (0x3268) + numStripesMax (22) * sizeof(Stripe) (0x8F8) = 0xF7B8 */
+                   const uint32_t mf_end_off = hdr_bytes + (uint32_t)mf->numStripesMax * (uint32_t)sizeof(QcomCamIpeStripingOutStripe);
+                   mf->stripingOutMultiFrameOffset = mf_end_off;
+          @@ -2333,18 +2694,16 @@
+               }
+           
+               uint32_t stripe_cursor = hdr_bytes;
+          -    QcomCamStripeSpan spans[QCOM_CAM_IPE680_MAX_STRIPES];
+           
+               for (uint32_t p = 0U; p < passes; p++) {
+                   const uint32_t is_full = (p == full_pass_idx) ? 1U : 0U;
+                   const uint32_t pw = (full_w / divs[p] > 2U) ? (full_w / divs[p]) : 2U;
+                   const uint32_t ph = (p == full_pass_idx) ? full_h : (((full_h + divs[p] - 1U) / divs[p] + 1U) & ~1U);
+          -        /* Live Xiaomi 13 R23 3-pass: P1 (DS4) uses 18 px overlap per side; full pass uses ov_px. */
+          -        const uint32_t p_ov_cur = is_full ? ov_px : ((passes == 3U && p == 1U) ? 18U : 16U);
+          -        const uint32_t ns = (passes == 3U && !cfg->ubwc_output && is_full)
+          -                                ? compute_ipe_p2_stripes(pw, spans, QCOM_CAM_IPE680_MAX_STRIPES)
+          -                                : (passes == 3U && !cfg->ubwc_output && p == 1U)
+          -                                      ? compute_ipe_balanced_stripes(pw, 200U, p_ov_cur, spans, QCOM_CAM_IPE680_MAX_STRIPES)
+          +        const uint32_t p_ov_cur = is_full ? ov_px : 16U;
+          +        const uint32_t ns = (official && is_full)
+          +                                ? ipe_split_full_pass(pw, sc, nsc, &split)
+          +                                : official
+          +                                      ? ipe_split_ds_pass(pw, spans, QCOM_CAM_IPE680_MAX_STRIPES)
+                                                 : qcom_cam_ipe_compute_stripes(pw, p_ov_cur,
+                                                                                cfg->ubwc_output ? 1 : 0,
+                                                                                spans, QCOM_CAM_IPE680_MAX_STRIPES);
+          @@ -2357,10 +2716,28 @@
+                   /* Authentic live Xiaomi 13 M14 PASS: LTMDCEnable=0, LTMIPEnable=0 (+0x2d4). */
+                   pp->LTMDCEnable        = 0;
+                   pp->LTMIPEnable        = 0;
+          -        /* Authentic live Xiaomi 13 M14 PASS zoomWindow (+0x1e0..+0x1ec): (ph<<16)|pw, pw<<16, ph. */
+          -        *(uint32_t *)(void *)(pp->zoomWindow + 0x04U) = (ph << 16) | pw;
+          -        *(uint32_t *)(void *)(pp->zoomWindow + 0x0CU) = (pw << 16);
+          -        *(uint32_t *)(void *)(pp->zoomWindow + 0x10U) = ph;
+          +        /* The part of this pass the outputs use: only the full pass is cut */
+          +        const uint32_t px = is_full ? wx : 0U, py = is_full ? wy : 0U;
+          +        const uint32_t pww = is_full ? ww : pw, pwh = is_full ? wh : ph;
+          +        const uint32_t pyl = py + pwh - 1U;
+          +        {
+          +            uint32_t *zw = (uint32_t *)(void *)pp->zoomWindow;
+          +            const uint32_t zoom = (windowed && p > 0U) ? 1U : 0U;
+          +            zw[0x04U / 4U] = (pwh << 16) | pww;
+          +            zw[0x0CU / 4U] = (pww << 16) | py;
+          +            zw[0x10U / 4U] = (zoom << 16) | pwh;
+          +            if (zoom != 0U) {
+          +                zw[0x00U / 4U] = (py << 16) | px;
+          +                zw[0x08U / 4U] = (px << 16) | 1U;
+          +                zw[0x14U / 4U] = (py << 16) | px;
+          +                zw[0x18U / 4U] = (pwh << 16) | pww;
+          +                zw[0x1CU / 4U] = 1U;
+          +            }
+          +        }
+          +        /* LTM grid of 12 x 9 cells over the pass, of at least 27 x 27 */
+          +        const uint32_t cell_w = (pw > 12U * 27U) ? ((pw + 11U) / 12U) : 27U;
+          +        const uint32_t cell_h = (ph > 9U * 27U) ? ((ph + 8U) / 9U) : 27U;
+          +        const uint32_t inv_cell = 65536U / cell_w, inv_cell_h = 65536U / cell_h;
+           
+                   /* Radius scale of ASF and the MFHDR blocks, and the ANR ellipse of this pass. The defaults are the values
+                    * of the 1920x1440 capture. */
+          @@ -2378,14 +2755,24 @@
+                       qcom_cam_ipe_lnr_ellipse(pw, (full_h + divs[p] - 1U) / divs[p], cfg->lnr_scale[0], cfg->lnr_scale[1], &lnr);
+                   }
+           
+          +        const int32_t  anr_y_base  = (p == 0U) ? (int32_t)0xFFEC0049U : ((p == 1U) ? (int32_t)0xFFD78292U : (int32_t)0xFFD7749BU);
+          +        const uint32_t anr_start_y = (uint32_t)(lnr_tuned ? (lnr.start_y + (int32_t)(((int64_t)lnr.step_y * py) >> 1))
+          +                                                          : (anr_y_base + (int32_t)py * (int32_t)((-(int64_t)anr_y_base * 2) / (int64_t)ph)));
+          +
+          +        /* Rows of the pass before (a quarter in size): ports 14, 15 (LTM) and 2 (noise reduction) */
+          +        uint32_t anr_y[3] = { 0U, 0U, 0U };
+          +        const uint32_t prev_rows  = (p > 0U && passes == 3U) ? ((((full_h + divs[p - 1U] - 1U) / divs[p - 1U]) + 1U) & ~1U) : 1U;
+          +        const int      to_bottom  = (pyl + 1U >= ph) ? 1 : 0;
+          +        const uint32_t ltm_y0     = (py != 0U) ? ((py - 4U) / 4U) : 0U;
+          +        const uint32_t ltm_y1     = ((pyl + 1U) / 4U < prev_rows) ? ((pyl + 1U) / 4U) : (prev_rows - 1U);
+          +        const uint32_t anr_y_pad  = (py != 0U) ? 8U : 0U;
+          +        const uint32_t anr_y_g0   = (py - anr_y_pad) / 4U;
+          +        const uint32_t anr_y_dc4  = to_bottom ? (prev_rows - 1U - anr_y_g0) : (((pwh + anr_y_pad + 3U) / 4U) | 1U);
+          +        const uint32_t anr_y_g1   = (anr_y_g0 + anr_y_dc4 < prev_rows) ? (anr_y_g0 + anr_y_dc4) : (prev_rows - 1U);
+                   if (passes == 3U) {
+                       /* Official Xiaomi 13 R23/M18 3-pass module1d & anrPassParams (verified bit-for-bit) */
+          -            const uint32_t cell_w_raw = pw / 12U;
+          -            const uint32_t cell_w = (cell_w_raw <= 27U) ? 27U : ((cell_w_raw + 1U) & ~1U);
+          -            const uint32_t inv_cell = 65536U / cell_w;
+          -            const uint32_t prev_h = (p > 0U) ? ((((full_h + divs[p - 1U] - 1U) / divs[p - 1U]) + 1U) & ~1U) : 0U;
+          -            const uint32_t ph1 = (ph > 0U) ? (ph - 1U) : 0U;
+          -            const uint32_t phc1 = (ph > 1U) ? ((ph >> 1) - 1U) : 0U;
+          +            const uint32_t ph1 = pwh - 1U;
+          +            const uint32_t phc1 = (pwh > 1U) ? ((pwh >> 1) - 1U) : 0U;
+                       uint32_t *pm = (uint32_t *)(void *)pp->module1d;
+                       pm[0x024U / 4U] = 1U;
+                       pm[0x028U / 4U] = ph1 << 16;
+          @@ -2396,15 +2783,19 @@
+                       pm[0x04CU / 4U] = ph1 << 16;
+                       pm[0x054U / 4U] = 1U;
+                       pm[0x058U / 4U] = phc1 << 16;
+          -            pm[0x0F8U / 4U] = cell_w << 16;
+          -            pm[0x0FCU / 4U] = inv_cell;
+          +            pm[0x0F8U / 4U] = cell_h << 16;
+          +            pm[0x0FCU / 4U] = ((py / cell_h) << 16) | inv_cell_h;
+          +            pm[0x100U / 4U] = ((((py % cell_h) * inv_cell_h) & 0xFFFFU) << 16) | (py % cell_h);
+          +            pm[0x108U / 4U] = (0U - (py / 2U)) << 16;
+          +            pm[0x10CU / 4U] = (0U - (py / 4U)) << 16;
+                       pm[0x110U / 4U] = 0x00020000U;
+                       pm[0x114U / 4U] = 0x00020000U;
+                       pm[0x118U / 4U] = 1U;
+                       pm[0x120U / 4U] = 1U;
+                       pm[0x154U / 4U] = 0x001B0000U;
+                       pm[0x158U / 4U] = 0x0000097BU;
+          -            pm[0x164U / 4U] = (p > 0U) ? ph1 : 0U;
+          +            pm[0x160U / 4U] = (py - 4U * ltm_y0) << 16;
+          +            pm[0x164U / 4U] = (p > 0U) ? (pyl - 4U * ltm_y0) : 0U;
+                       pm[0x16CU / 4U] = 0x00010000U;
+                       pm[0x190U / 4U] = radius_cfg;
+                       pm[0x19CU / 4U] = radius_cfg;
+          @@ -2413,16 +2804,19 @@
+                       }
+                       /* anrPassParams (+0x1fc..+0x213) */
+                       if (p > 0U) {
+          -                *(uint32_t *)(void *)(pp->anrPassParams + 0x04U) = prev_h ? (prev_h - 1U) : 0U;
+          -                *(uint32_t *)(void *)(pp->anrPassParams + 0x08U) = ph1;
+          +                anr_y[0] = py;
+          +                anr_y[1] = (anr_y_pad << 16) | anr_y_dc4;
+          +                anr_y[2] = (py << 16) | (pwh + anr_y_pad - 1U);
+          +                *(uint32_t *)(void *)(pp->anrPassParams + 0x00U) = anr_y[0];
+          +                *(uint32_t *)(void *)(pp->anrPassParams + 0x04U) = anr_y[1];
+          +                *(uint32_t *)(void *)(pp->anrPassParams + 0x08U) = anr_y[2];
+                       }
+                       *(uint32_t *)(void *)(pp->anrPassParams + 0x0CU) =
+          -                lnr_tuned ? (uint32_t)lnr.start_y
+          -                          : ((p == 0U) ? 0xFFEC0049U : ((p == 1U) ? 0xFFD78292U : 0xFFD7749BU));
+          +                anr_start_y;
+                       if (p == 2U) {
+          -                *(uint32_t *)(void *)(pp->anrPassParams + 0x10U) = 1U;
+          +                *(uint32_t *)(void *)(pp->anrPassParams + 0x10U) = (py << 16) | 1U;
+                       }
+          -            *(uint32_t *)(void *)(pp->anrPassParams + 0x14U) = ph1;
+          +            *(uint32_t *)(void *)(pp->anrPassParams + 0x14U) = pyl;
+                   }
+           
+                   const uint32_t disp_on = (is_full && cfg->disp_width > 0U && cfg->disp_height > 0U) ? 1U : 0U;
+          @@ -2440,14 +2834,13 @@
+                    *   P0 (DS16): 0, 26, 28(0..1), 31(0..9), 32(0..1), 33, 34
+                    *   P1 (DS4):  0, 2(prev), 14(prev), 15(prev), 26, 28, 31, 32, 33, 34
+                    *   P2 (FULL): 0, 2(prev), 14(prev), 15(prev), 20(disp), 21(vid/app), 28, 29, 31, 32 */
+          -        pp->lineRange[QCOM_CAM_IPE_STRIPE_PORT_MAIN_FETCH][0] = 0U;
+          -        pp->lineRange[QCOM_CAM_IPE_STRIPE_PORT_MAIN_FETCH][1] = (uint16_t)(ph - 1U);
+          +        pp->lineRange[QCOM_CAM_IPE_STRIPE_PORT_MAIN_FETCH][0] = (uint16_t)py;
+          +        pp->lineRange[QCOM_CAM_IPE_STRIPE_PORT_MAIN_FETCH][1] = (uint16_t)pyl;
+                   if (passes == 3U) {
+          -            const uint32_t prev_h1 = (p > 0U) ? (((((full_h + divs[p - 1U] - 1U) / divs[p - 1U]) + 1U) & ~1U) - 1U) : 0U;
+                       if (p > 0U) {
+          -                pp->lineRange[2U][1]  = (uint16_t)prev_h1;
+          -                pp->lineRange[14U][1] = (uint16_t)prev_h1;
+          -                pp->lineRange[15U][1] = (uint16_t)prev_h1;
+          +                pp->lineRange[2U][0]  = (uint16_t)anr_y_g0; pp->lineRange[2U][1]  = (uint16_t)anr_y_g1;
+          +                pp->lineRange[14U][0] = (uint16_t)ltm_y0;   pp->lineRange[14U][1] = (uint16_t)ltm_y1;
+          +                pp->lineRange[15U][0] = (uint16_t)ltm_y0;   pp->lineRange[15U][1] = (uint16_t)ltm_y1;
+                       }
+                       if (p < 2U) {
+                           pp->lineRange[26U][1] = (uint16_t)(ph - 1U);
+          @@ -2467,47 +2860,74 @@
+                       pp->lineRange[QCOM_CAM_IPE_STRIPE_PORT_APP_OUT][1]    = app_on  ? (uint16_t)(app_h  - 1U) : 0U;
+                   }
+           
+          -        if (is_full || passes == 3U) {
+          -            const uint32_t disp_h_c = (disp_h > 1U) ? (disp_h >> 1) : 1U;
+          -            const uint32_t vid_h_c  = (vid_h  > 1U) ? (vid_h  >> 1) : 1U;
+          -            const uint32_t app_h_c  = (app_h  > 1U) ? (app_h  >> 1) : 1U;
+          -            /* R23 P0/P1 & M18 P2: unused/non-output ports keep 1:1 (ph, ph, en=0, step=0x00200000),
+          -             * NO 2:1 chroma downscale! */
+          -            if (vid_on || passes == 3U) {
+          -                pp->cropPass[6U].enable = 1; pp->cropPass[6U].lastOut = (int16_t)(vid_h - 1U);
+          -                pp->cropPass[7U].enable = 1; pp->cropPass[7U].lastOut = (int16_t)((vid_on ? vid_h_c : (ph >> 1)) - 1U);
+          -                fill_mnds_1d(&pp->mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y], ph, vid_on ? vid_h   : ph, 0U, 0U, vid_on ? vid_h   : ph, 0U);
+          -                fill_mnds_1d(&pp->mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C], ph, vid_on ? vid_h_c : ph, 0U, 0U, vid_on ? vid_h_c : ph, 0U);
+          +        if (official) {
+          +            /* Rows: every output of the full pass cuts its part out of the window */
+          +            for (uint32_t k = 0U; k < 3U; k++) {
+          +                const uint32_t mi = kIpeScalerIdx[k], ci = kIpeScalerCrop[k];
+          +                if (is_full && k < nsc) {
+          +                    ipe_fill_scaler_1d(&pp->mndsPass[mi], &pp->mndsPass[mi + 1U], &pp->cropPass[ci], &pp->cropPass[ci + 1U],
+          +                                       sc[k].step_y, (int32_t)(sc[k].y - py), 0, 0, (int32_t)sc[k].out_h - 1);
+          +                } else {
+          +                    ipe_fill_unscaled_1d(&pp->mndsPass[mi], &pp->mndsPass[mi + 1U], &pp->cropPass[ci],
+          +                                         &pp->cropPass[ci + 1U], pwh);
+          +                }
+                       }
+          -            if (disp_on || passes == 3U) {
+          -                pp->cropPass[8U].enable = 1; pp->cropPass[8U].lastOut = (int16_t)(disp_h - 1U);
+          -                pp->cropPass[9U].enable = 1; pp->cropPass[9U].lastOut = (int16_t)((disp_on ? disp_h_c : (ph >> 1)) - 1U);
+          -                fill_mnds_1d(&pp->mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_Y], ph, disp_on ? disp_h   : ph, 0U, 0U, disp_on ? disp_h   : ph, 0U);
+          -                fill_mnds_1d(&pp->mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_C], ph, disp_on ? disp_h_c : ph, 0U, 0U, disp_on ? disp_h_c : ph, 0U);
+          -            }
+          -            if (app_on || passes == 3U) {
+          -                pp->cropPass[10U].enable = 1; pp->cropPass[10U].lastOut = (int16_t)(app_h - 1U);
+          -                pp->cropPass[11U].enable = 1; pp->cropPass[11U].lastOut = (int16_t)((app_on ? app_h_c : (ph >> 1)) - 1U);
+          -                fill_mnds_1d(&pp->mndsPass[QCOM_CAM_IPE_MNDS_IDX_APP_Y], ph, app_on ? app_h   : ph, 0U, 0U, app_on ? app_h   : ph, 0U);
+          -                fill_mnds_1d(&pp->mndsPass[QCOM_CAM_IPE_MNDS_IDX_APP_C], ph, app_on ? app_h_c : ph, 0U, 0U, app_on ? app_h_c : ph, 0U);
+          +            pp->cropPass[13U].enable = 1; pp->cropPass[13U].lastOut = (int16_t)(pwh - 1U);
+          +        } else if (is_full) {
+          +            const uint32_t on[3]  = { disp_on, vid_on, app_on };
+          +            const uint32_t len[3] = { disp_h, vid_h, app_h };
+          +            for (uint32_t k = 0U; k < 3U; k++) {
+          +                if (on[k] == 0U) continue;
+          +                const uint32_t mi = kIpeScalerIdx[k], ci = kIpeScalerCrop[k];
+          +                const uint32_t len_c = (len[k] > 1U) ? (len[k] >> 1) : 1U;
+          +                pp->cropPass[ci].enable = 1;      pp->cropPass[ci].lastOut      = (int16_t)(len[k] - 1U);
+          +                pp->cropPass[ci + 1U].enable = 1; pp->cropPass[ci + 1U].lastOut = (int16_t)(len_c - 1U);
+          +                fill_mnds_1d(&pp->mndsPass[mi],      ph, len[k], 0U, 0U, len[k], 0U);
+          +                fill_mnds_1d(&pp->mndsPass[mi + 1U], ph, len_c,  0U, 0U, len_c,  0U);
+                       }
+                       pp->cropPass[13U].enable = 1; pp->cropPass[13U].lastOut = (int16_t)(ph - 1U);
+                   }
+           
+                   QcomCamIpeStripingOutStripe *s_arr = (QcomCamIpeStripingOutStripe *)(out_buf + stripe_cursor);
+          +        uint32_t wm26_end = pw;
+                   for (uint32_t s = 0U; s < ns; s++) {
+                       QcomCamIpeStripingOutStripe *st = &s_arr[s];
+          -            /* Official Xiaomi 13 R23 stripes run RIGHT-TO-LEFT on 3-pass (S_0 has is_last=1, S_{ns-1} has is_first=1). */
+          -            const QcomCamStripeSpan *sp = (passes == 3U) ? &spans[ns - 1U - s] : &spans[s];
+          +            /* From right to left with three passes: the first stripe has is_last, the last one is_first */
+          +            const QcomCamStripeSpan *sp = &spans[s];
+           
+                       uint32_t disp_s0 = sp->out_first, disp_s1 = (uint32_t)sp->out_last + 1U;
+                       uint32_t vid_s0  = sp->out_first, vid_s1  = (uint32_t)sp->out_last + 1U;
+                       uint32_t app_s0  = sp->out_first, app_s1  = (uint32_t)sp->out_last + 1U;
+          -            if (is_full) {
+          +            if (is_full && official) {
+          +                disp_s0 = split.out[0][s][0]; disp_s1 = (uint32_t)split.out[0][s][1] + 1U;
+          +                vid_s0  = split.out[1][s][0]; vid_s1  = (uint32_t)split.out[1][s][1] + 1U;
+          +                calc_scaled_stripe_span(sp, pw, app_w,  &app_s0,  &app_s1);
+          +            } else if (is_full) {
+                           calc_scaled_stripe_span(sp, pw, disp_w, &disp_s0, &disp_s1);
+                           calc_scaled_stripe_span(sp, pw, vid_w,  &vid_s0,  &vid_s1);
+                           calc_scaled_stripe_span(sp, pw, app_w,  &app_s0,  &app_s1);
+                       }
+          +
+          +            /* Columns of the pass before (a quarter in size), as for the rows of the pass */
+          +            const uint32_t prev_cols  = (p > 0U && passes == 3U) ? ((full_w / divs[p - 1U] > 2U) ? (full_w / divs[p - 1U]) : 2U) : 1U;
+          +            const uint32_t s_in0 = sp->in_first, s_in1 = sp->in_last, s_iw = s_in1 - s_in0 + 1U;
+          +            const int      to_right   = (s_in1 + 1U >= pw) ? 1 : 0;
+          +            const uint32_t ltm_x0     = sp->is_first ? ((s_in0 != 0U) ? ((s_in0 - 4U) / 4U) : 0U) : ((s_in0 + 15U) / 4U);
+          +            const uint32_t ltm_x1     = to_right ? (prev_cols - 1U)
+          +                                        : (sp->is_last ? ((s_in1 + 1U) / 4U) : ((s_in1 - 14U) / 4U));
+          +            const uint32_t anr_x_in   = sp->is_first ? s_in0 : (s_in0 + 4U);
+          +            const uint32_t anr_x_pad  = sp->is_first ? ((s_in0 != 0U) ? 8U : 0U) : ((anr_x_in & 7U) + 4U);
+          +            const uint32_t anr_x_g0   = (((s_in0 - anr_x_pad) / 4U) / 10U) * 10U;
+          +            const uint32_t anr_x_left = (s_in0 - anr_x_pad) / 4U - anr_x_g0;
+          +            const uint32_t anr_x_raw  = anr_x_left + (s_iw + anr_x_pad + 3U) / 4U;
+          +            const uint32_t anr_x_dc4  = to_right ? (anr_x_raw - 1U) : (anr_x_raw | 1U);
+          +            const uint32_t anr_x_g1r  = ((anr_x_g0 + anr_x_dc4 + 9U) / 10U) * 10U - 1U;
+          +            const uint32_t anr_x_g1   = (to_right || anr_x_g1r >= prev_cols) ? (prev_cols - 1U) : anr_x_g1r;
+          +            /* Port 26 writes the DS4 pass in units of 10 columns */
+          +            const uint32_t wm26_x0    = sp->is_first ? 0U
+          +                                        : ((s_in0 + IPE_PASS_DS_WM_EDGE_PX + IPE_PASS_DS_WM_ALIGN_PX - 1U) / IPE_PASS_DS_WM_ALIGN_PX) *
+          +                                              IPE_PASS_DS_WM_ALIGN_PX;
+          +            const uint32_t wm26_x1    = wm26_end - 1U;
+           
+                       st->pixelRange[QCOM_CAM_IPE_STRIPE_PORT_MAIN_FETCH][0] = sp->in_first;
+                       st->pixelRange[QCOM_CAM_IPE_STRIPE_PORT_MAIN_FETCH][1] = sp->in_last;
+          @@ -2532,25 +2952,13 @@
+                           /* Official Xiaomi 13 R23 P0/P1 (verified 10/10 bit-exact & live-proven done_err=0!):
+                            * ports 26 & 33 are core output [out_first, out_last], port 34 is padded +/-2 px;
+                            * port 2 is floor_10(in_first/4)..ceil_10(in_last/4+1)-1, ports 14/15 are in/4 +/- 4. */
+          -                const uint32_t prev_w = (p > 0U) ? ((full_w / divs[p - 1U] > 2U) ? (full_w / divs[p - 1U]) : 2U) : 0U;
+          -                const uint32_t p0 = sp->in_first, p1 = sp->in_last;
+                           const uint32_t o0 = sp->out_first, o1 = sp->out_last;
+          -                st->pixelRange[26U][0] = (uint16_t)o0;
+          -                st->pixelRange[26U][1] = (uint16_t)o1;
+          +                st->pixelRange[26U][0] = (uint16_t)wm26_x0;
+          +                st->pixelRange[26U][1] = (uint16_t)wm26_x1;
+                           st->pixelRange[33U][0] = (uint16_t)o0;
+                           st->pixelRange[33U][1] = (uint16_t)o1;
+          -                st->pixelRange[34U][0] = (uint16_t)(sp->is_first ? o0 : ((o0 >= 2U) ? (o0 - 2U) : 0U));
+          -                st->pixelRange[34U][1] = (uint16_t)(sp->is_last  ? o1 : ((o1 + 2U < pw) ? (o1 + 2U) : (pw - 1U)));
+          -                if (p > 0U && prev_w > 0U) {
+          -                    const uint32_t g2_0  = sp->is_first ? 0U : (((p0 / 4U) / 10U) * 10U);
+          -                    const uint32_t g2_1r = ((((p1 / 4U) + 1U) + 9U) / 10U) * 10U - 1U;
+          -                    const uint32_t g2_1  = sp->is_last ? (prev_w - 1U) : ((g2_1r < prev_w) ? g2_1r : (prev_w - 1U));
+          -                    const uint32_t g14_0 = sp->is_first ? 0U : ((p0 / 4U) + 4U);
+          -                    const uint32_t g14_1 = sp->is_last ? (prev_w - 1U) : (((p1 + 1U) / 4U >= 4U) ? ((p1 + 1U) / 4U - 4U) : 0U);
+          -                    st->pixelRange[2U][0]  = (uint16_t)g2_0;  st->pixelRange[2U][1]  = (uint16_t)g2_1;
+          -                    st->pixelRange[14U][0] = (uint16_t)g14_0; st->pixelRange[14U][1] = (uint16_t)g14_1;
+          -                    st->pixelRange[15U][0] = (uint16_t)g14_0; st->pixelRange[15U][1] = (uint16_t)g14_1;
+          -                }
+          +                st->pixelRange[34U][0] = (uint16_t)((sp->is_first || p == 0U) ? o0 : (o0 - 2U));
+          +                st->pixelRange[34U][1] = (uint16_t)((sp->is_last || p == 0U) ? o1 : (o1 + 2U));
+                           st->pixelRange[28U][1] = 1023U;
+                           st->pixelRange[32U][1] = 255U;
+                       } else {
+          @@ -2571,49 +2979,40 @@
+                       if (passes == 3U) {
+                           /* Official Xiaomi 13 R23 3-pass per-stripe module1d, anrStripeParams, asf, qos, tailMid
+                            * (verified 7/7 stripes bit-exact on R23 1920x1440!) */
+          -                const uint32_t cell_w_raw = pw / 12U;
+          -            const uint32_t cell_w = (cell_w_raw <= 27U) ? 27U : ((cell_w_raw + 1U) & ~1U);
+          -                const uint32_t inv_cell = 65536U / cell_w;
+          -                const uint32_t ip_s = sp->is_first ? 0U : ((uint32_t)sp->in_first + 16U);
+          +                const uint32_t ip_s = sp->is_first ? s_in0 : (s_in0 + 16U);
+                           const uint32_t ip_c = ip_s / cell_w;
+                           const uint32_t ip_d = ip_s % cell_w;
+                           const uint32_t ip_p = (ip_d * inv_cell) & 0xFFFFU;
+          -                const uint32_t prev_w = (p > 0U) ? ((full_w / divs[p - 1U] > 2U) ? (full_w / divs[p - 1U]) : 2U) : 0U;
+          -                if (p == 2U && prev_w > 0U) {
+          -                    const uint32_t g2_0  = sp->is_first ? 0U : (((uint32_t)sp->in_first / 4U) / 10U) * 10U;
+          -                    const uint32_t g2_1r = ((((uint32_t)sp->in_last / 4U) + 1U) + 9U) / 10U * 10U - 1U;
+          -                    const uint32_t g2_1  = sp->is_last ? (prev_w - 1U) : ((g2_1r < prev_w) ? g2_1r : (prev_w - 1U));
+          -                    const uint32_t pw0   = sp->is_first ? 0U : (((uint32_t)sp->in_first + 16U) / 4U);
+          -                    const uint32_t pw1r  = ((uint32_t)sp->in_last >= 14U) ? (((uint32_t)sp->in_last - 14U) / 4U) : 0U;
+          -                    const uint32_t pw1   = sp->is_last ? (prev_w - 1U) : ((pw1r < prev_w) ? pw1r : (prev_w - 1U));
+          -                    st->pixelRange[2U][0]  = (uint16_t)g2_0; st->pixelRange[2U][1]  = (uint16_t)g2_1;
+          -                    st->pixelRange[14U][0] = (uint16_t)pw0;  st->pixelRange[14U][1] = (uint16_t)pw1;
+          -                    st->pixelRange[15U][0] = (uint16_t)pw0;  st->pixelRange[15U][1] = (uint16_t)pw1;
+          +                if (p > 0U) {
+          +                    st->pixelRange[2U][0]  = (uint16_t)anr_x_g0; st->pixelRange[2U][1]  = (uint16_t)anr_x_g1;
+          +                    st->pixelRange[14U][0] = (uint16_t)ltm_x0;   st->pixelRange[14U][1] = (uint16_t)ltm_x1;
+          +                    st->pixelRange[15U][0] = (uint16_t)ltm_x0;   st->pixelRange[15U][1] = (uint16_t)ltm_x1;
+          +                }
+          +                if (p == 2U) {
+                               st->pixelRange[28U][1] = 1023U;
+                               st->pixelRange[32U][1] = 255U;
+                           }
+          -                st->qosIPEcounter = iw * ph;
+          +                st->qosIPEcounter = iw * pwh;
+                           st->mfhdr_ltm_rgb_in_width = 1U;
+                           /* Stripe module1d (+0x0ac..+0x287): verified 10/10 bit-exact on Xiaomi 13 M14 P0/P1/P2. */
+                           uint32_t *sm = (uint32_t *)(void *)st->module1d;
+          -                const uint32_t iw1 = (iw > 0U) ? (iw - 1U) : 0U;
+                           const uint32_t cw_s = (uint32_t)(sp->out_last - sp->out_first + 1U);
+          -                const uint32_t cw1  = (cw_s > 0U) ? (cw_s - 1U) : 0U;
+                           const uint32_t p2_base_ov = (p == 2U) ? ((sp->is_first ? 0U : 26U) + (sp->is_last ? 0U : 26U)) : 0U;
+                           const uint32_t m28_w = (p == 2U && iw > p2_base_ov) ? (iw - p2_base_ov) : cw_s;
+                           const uint32_t m28_1 = (m28_w > 0U) ? (m28_w - 1U) : 0U;
+                           const uint32_t right_ext_3c = (ltm_w > 0U) ? (ltm_w - 1U) : 0U;
+                           const uint32_t right_ext_4c = sp->is_first ? right_ext_3c : (ltm_w + 3U);
+          -                const uint32_t right_ext_58 = (sp->is_first || sp->is_last) ? (ltm_w + 2U) : (ltm_w + 6U);
+          +                const uint32_t right_ext_58 = (sp->is_first && sp->is_last) ? (ltm_w - 1U)
+          +                                              : ((sp->is_first || sp->is_last) ? (ltm_w + 2U) : (ltm_w + 6U));
+                           sm[0x024U / 4U] = 1U;
+          -                sm[0x028U / 4U] = (p == 0U) ? (iw1 << 16) : (m28_1 << 16);
+          -                sm[0x03CU / 4U] = (p == 0U) ? ((iw1 << 16) | 1U) : ((right_ext_3c << 16) | 1U);
+          -                sm[0x040U / 4U] = (p == 0U || sp->is_first) ? 0x0001FFFFU : 0x00010001U;
+          +                sm[0x028U / 4U] = m28_1 << 16;
+          +                sm[0x03CU / 4U] = (right_ext_3c << 16) | 1U;
+          +                sm[0x040U / 4U] = sp->is_first ? 0x0001FFFFU : 0x00010001U;
+                           sm[0x044U / 4U] = 0x00180000U;
+                           sm[0x048U / 4U] = 1U;
+          -                sm[0x04CU / 4U] = (p == 0U) ? (iw1 << 16) : ((right_ext_4c << 16) | (sp->is_first ? 0U : 4U));
+          +                sm[0x04CU / 4U] = (right_ext_4c << 16) | (sp->is_first ? 0U : 4U);
+                           sm[0x054U / 4U] = 1U;
+          -                sm[0x058U / 4U] = (p == 0U) ? ((iw1 >> 1) << 16) : ((right_ext_58 >> 1) << 16);
+          +                sm[0x058U / 4U] = (right_ext_58 >> 1) << 16;
+                           sm[0x0F8U / 4U] = cell_w << 16;
+                           sm[0x0FCU / 4U] = (ip_c << 16) | inv_cell;
+                           sm[0x100U / 4U] = (ip_p << 16) | ip_d;
+          @@ -2623,99 +3022,73 @@
+                           sm[0x120U / 4U] = 1U;
+                           sm[0x154U / 4U] = 0x001B0000U;
+                           sm[0x158U / 4U] = 0x0000097BU;
+          -                if (p > 0U && !sp->is_first) {
+          -                    sm[0x160U / 4U] = 0x00020000U;
+          +                sm[0x108U / 4U] = (0U - (px / 2U)) << 16;
+          +                sm[0x10CU / 4U] = (0U - (px / 4U)) << 16;
+          +                if (p > 0U) {
+          +                    sm[0x160U / 4U] = (ip_s - 4U * ltm_x0) << 16;
+          +                    sm[0x164U / 4U] = (sp->is_last ? s_in1 : (s_in1 - 16U)) - 4U * ltm_x0;
+                           }
+          +                /* anrStripeParams (+0x288..+0x2d3): the columns of this pass and of the pass before that the noise
+          +                 * reduction reads; the DS4 columns start on a multiple of 8 pixels (anr_x_pad). */
+                           if (p > 0U) {
+          -                    /* Verified 9/9 bit-exact on Xiaomi 13 M14 P1_S0/S1 & P2_S0..S6:
+          -                     * ltm_w + (is_first ? -1 : +1) (P1: 242 -> 243/241; P2: 286->287, 296->297, 284->283). */
+          -                    sm[0x164U / 4U] = sp->is_first ? (ltm_w - 1U) : (ltm_w + 1U);
+          -                }
+          -                /* anrStripeParams (+0x288..+0x2d3) — verified 9/9 bit-exact on Xiaomi 13 M14 P1/P2:
+          -                 *   anr_in  = is_first ? 0 : (in_first + 4)
+          -                 *   anr_pad = is_first ? 0 : ((anr_in & 7) + 4)   (DC4 8-px phase alignment!)
+          -                 *   +0x00   = (anr_left << 16) | anr_in
+          -                 *   +0x04   = (anr_pad  << 16) | (((iw + anr_pad + 3) / 4) + (is_first ? 1 : 3))
+          -                 *   +0x08   = (in_first << 16) | (iw + anr_pad - 1) */
+          -                const uint32_t anr_in   = sp->is_first ? 0U : ((uint32_t)sp->in_first + 4U);
+          -                const uint32_t anr_pad  = sp->is_first ? 0U : ((anr_in & 7U) + 4U);
+          -                const uint32_t anr_aln  = sp->is_first ? 0U : ((uint32_t)sp->in_first - anr_pad);
+          -                const uint32_t anr_g2_0 = sp->is_first ? 0U : (((anr_aln / 4U) / 10U) * 10U);
+          -                const uint32_t anr_left = sp->is_first ? 0U : ((anr_aln / 4U) - anr_g2_0);
+          -                const uint32_t anr_iw   = iw + anr_pad;
+          -                if (p > 0U && prev_w > 0U) {
+          -                    st->pixelRange[2U][0] = (uint16_t)anr_g2_0;
+          -                }
+          -                if (p > 0U) {
+          -                    const uint32_t anr_dc4_raw = anr_left + ((anr_iw + 3U) / 4U);
+          -                    const uint32_t anr_dc4_w   = sp->is_last
+          -                                                     ? ((anr_dc4_raw > 0U) ? (anr_dc4_raw - 1U) : 0U)
+          -                                                     : (anr_dc4_raw | 1U);
+          -                    if (prev_w > 0U) {
+          -                        const uint32_t g2_1_req = ((((anr_g2_0 + anr_dc4_w) + 9U) / 10U) * 10U) - 1U;
+          -                        const uint32_t g2_1_new = (sp->is_last || g2_1_req >= prev_w) ? (prev_w - 1U) : g2_1_req;
+          -                        if (g2_1_new > st->pixelRange[2U][1]) {
+          -                            st->pixelRange[2U][1] = (uint16_t)g2_1_new;
+          -                        }
+          -                    }
+          -                    *(uint32_t *)(void *)(st->anrStripeParams + 0x00U) = (anr_left << 16) | anr_in;
+          -                    *(uint32_t *)(void *)(st->anrStripeParams + 0x04U) = (anr_pad << 16) | anr_dc4_w;
+          -                    *(uint32_t *)(void *)(st->anrStripeParams + 0x08U) = ((uint32_t)sp->in_first << 16) | (anr_iw - 1U);
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x00U) = (anr_x_left << 16) | anr_x_in;
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x04U) = (anr_x_pad << 16) | anr_x_dc4;
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x08U) = (s_in0 << 16) | (s_iw + anr_x_pad - 1U);
+                               *(uint32_t *)(void *)(st->anrStripeParams + 0x34U) = 1U;
+          +                } else {
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x00U) = anr_x_in;
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x08U) = s_in0 << 16;
+                           }
+                           const int32_t anr_base = (p == 0U) ? (int32_t)0xFFE77756U : (int32_t)0xFFCEC284U;
+                           const int32_t anr_step = (pw > 0U) ? (int32_t)(((int64_t)(-anr_base) * 2) / (int64_t)pw) : 0;
+          -                const uint32_t anr_off = sp->is_first ? 0U : ((uint32_t)sp->in_first + 6U);
+          +                const uint32_t anr_off = sp->is_first ? s_in0 : (s_in0 + 6U);
+                           *(uint32_t *)(void *)(st->anrStripeParams + 0x0CU) =
+                               lnr_tuned ? (uint32_t)(int32_t)((((int64_t)anr_off - lnr.center_x) * lnr.step_x + 1) >> 1)
+                                         : (uint32_t)(anr_base + (int32_t)anr_off * anr_step);
+                           if (p > 0U) {
+          -                    const uint32_t prev_h1 = ((((full_h + divs[p - 1U] - 1U) / divs[p - 1U] + 1U) & ~1U) - 1U);
+          -                    *(uint32_t *)(void *)(st->anrStripeParams + 0x14U) = prev_h1;
+          -                    *(uint32_t *)(void *)(st->anrStripeParams + 0x18U) = (ph > 0U) ? (ph - 1U) : 0U;
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x10U) = anr_y[0];
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x14U) = anr_y[1];
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x18U) = anr_y[2];
+                           }
+          -                *(uint32_t *)(void *)(st->anrStripeParams + 0x1CU) =
+          -                    lnr_tuned ? (uint32_t)lnr.start_y : ((p == 0U) ? 0xFFEC0049U : 0xFFD7749BU);
+          -                if (sp->is_first) {
+          -                    *(uint32_t *)(void *)(st->anrStripeParams + 0x20U) = 0x00000019U;
+          -                }
+          +                *(uint32_t *)(void *)(st->anrStripeParams + 0x1CU) = anr_start_y;
+          +                *(uint32_t *)(void *)(st->anrStripeParams + 0x20U) = ipe_dither_seed(anr_off, py);
+                           if (p < 2U) {
+          -                    if (p == 1U) {
+          -                        const uint32_t p1_2b4 = (sp->left_overlap > 12U) ? (sp->left_overlap - 12U) : 0U;
+          -                        *(uint32_t *)(void *)(st->anrStripeParams + 0x2CU) = p1_2b4 << 16;
+          -                        *(uint32_t *)(void *)(st->anrStripeParams + 0x30U) = cw1 + p1_2b4;
+          -                        *(uint32_t *)(void *)(st->anrStripeParams + 0x38U) = sp->out_first;
+          -                    } else {
+          -                        *(uint32_t *)(void *)(st->anrStripeParams + 0x30U) = (ltm_w > 0U) ? (ltm_w - 1U) : 0U;
+          -                    }
+          +                    const uint32_t wm26_pad = sp->is_first ? 0U : (wm26_x0 - s_in0 - IPE_PASS_DS_WM_EDGE_PX);
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x2CU) = wm26_pad << 16;
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x30U) = wm26_x1 - wm26_x0 + wm26_pad;
+          +                    *(uint32_t *)(void *)(st->anrStripeParams + 0x38U) = wm26_x0;
+                           }
+                           *(uint32_t *)(void *)(st->anrStripeParams + 0x3CU) = iw / 2U;
+          -                *(uint32_t *)(void *)(st->anrStripeParams + 0x40U) = ph / 2U;
+          +                *(uint32_t *)(void *)(st->anrStripeParams + 0x40U) = pwh / 2U;
+                           *(uint32_t *)(void *)(st->anrStripeParams + 0x44U) = iw;
+          -                *(uint32_t *)(void *)(st->anrStripeParams + 0x48U) = ph;
+          +                *(uint32_t *)(void *)(st->anrStripeParams + 0x48U) = pwh;
+                           /* asf (+0x3a4..+0x3c3): exact radial distance verified 10/10 stripes on R23 (0 LSB) */
+          -                const uint32_t asf_x = sp->is_first ? 0U : ((uint32_t)sp->in_first + 18U);
+          +                const uint32_t asf_x = sp->is_first ? s_in0 : (s_in0 + 18U);
+                           const int32_t  asf_dx = (int32_t)asf_x - (int32_t)(pw / 2U);
+          -                const int32_t  asf_dy = -(int32_t)(ph / 2U);
+          -                *(uint32_t *)(void *)(st->asf + 0x00U) = asf_x;
+          +                const int32_t  asf_dy = (int32_t)py - (int32_t)(ph / 2U);
+          +                *(uint32_t *)(void *)(st->asf + 0x00U) = (py << 16) | asf_x;
+                           *(uint32_t *)(void *)(st->asf + 0x04U) = radius_cfg;
+                           *(uint32_t *)(void *)(st->asf + 0x08U) = (uint32_t)(asf_dx * asf_dx + asf_dy * asf_dy);
+                           *(uint32_t *)(void *)(st->asf + 0x0CU) = (((uint32_t)asf_dy & 0xFFFFU) << 16) |
+                                                                    ((uint32_t)asf_dx & 0xFFFFU);
+                           const uint32_t asf_ov = (sp->is_first ? 0U : 18U) + (sp->is_last ? 0U : 18U);
+          -                const uint32_t asf_w = (p >= 1U && iw > asf_ov) ? (iw - asf_ov) : ltm_w;
+          +                const uint32_t asf_w = (iw > asf_ov) ? (iw - asf_ov) : ltm_w;
+                           *(uint32_t *)(void *)(st->asf + 0x10U) = asf_w / 2U;
+          -                *(uint32_t *)(void *)(st->asf + 0x14U) = ph / 2U;
+          +                *(uint32_t *)(void *)(st->asf + 0x14U) = pwh / 2U;
+                           *(uint32_t *)(void *)(st->asf + 0x18U) = asf_w;
+          -                *(uint32_t *)(void *)(st->asf + 0x1CU) = ph;
+          +                *(uint32_t *)(void *)(st->asf + 0x1CU) = pwh;
+                           /* tailMid (+0x7c4..+0x86f): mfhdr_mac, dsx, LtmMultiPass */
+                           *(uint32_t *)(void *)(st->tailMid + 0x004U) = 0x00010000U;
+          -                if (p > 0U && !sp->is_first) {
+          +                if (!sp->is_first) {
+                               *(uint32_t *)(void *)(st->tailMid + 0x018U) = 1U;
+                               *(uint32_t *)(void *)(st->tailMid + 0x01CU) = 1U;
+                           }
+                           *(uint32_t *)(void *)(st->tailMid + 0x028U) = radius_cfg;
+                           *(uint32_t *)(void *)(st->tailMid + 0x034U) = radius_cfg;
+          +                *(uint32_t *)(void *)(st->tailMid + 0x040U) = (0U - (px / 2U)) << 16;
+          +                *(uint32_t *)(void *)(st->tailMid + 0x044U) = (0U - (px / 4U)) << 16;
+          +                *(uint32_t *)(void *)(st->tailMid + 0x060U) = (0U - (py / 2U)) << 16;
+          +                *(uint32_t *)(void *)(st->tailMid + 0x064U) = (0U - (py / 4U)) << 16;
+                           *(uint32_t *)(void *)(st->tailMid + 0x048U) = 0x00020000U;
+                           *(uint32_t *)(void *)(st->tailMid + 0x04CU) = 0x00020000U;
+                           *(uint32_t *)(void *)(st->tailMid + 0x050U) = 1U;
+          @@ -2724,91 +3097,44 @@
+                           *(uint32_t *)(void *)(st->tailMid + 0x06CU) = 0x00020000U;
+                           *(uint32_t *)(void *)(st->tailMid + 0x070U) = 1U;
+                           *(uint32_t *)(void *)(st->tailMid + 0x078U) = 1U;
+          -                *(uint32_t *)(void *)(st->tailMid + 0x0A0U) = (p == 0U) ? 0x00000100U : ((ip_s << 16) | ((p == 1U) ? 0x0101U : 0x0001U));
+          +                *(uint32_t *)(void *)(st->tailMid + 0x0A0U) = (ip_s << 16) | ((p == 0U) ? 0x0100U : ((p == 1U) ? 0x0101U : 0x0001U));
+                           *(uint32_t *)(void *)(st->tailMid + 0x0A4U) =
+          -                    (p == 0U) ? 0U : (((uint32_t)(st->pixelRange[14U][1] - st->pixelRange[14U][0] + 1U)) << 16);
+          +                    (p == 0U) ? 0U : ((((uint32_t)(st->pixelRange[14U][1] - st->pixelRange[14U][0] + 1U)) << 16) | py);
+                           *(uint32_t *)(void *)(st->tailMid + 0x0A8U) = ltm_w;
+                       }
+           
+          -            if (is_full || passes == 3U) {
+          -                const uint32_t disp_len = (disp_s1 > disp_s0) ? (disp_s1 - disp_s0) : 1U;
+          -                const uint32_t vid_len  = (vid_s1  > vid_s0)  ? (vid_s1  - vid_s0)  : 1U;
+          -                const uint32_t app_len  = (app_s1  > app_s0)  ? (app_s1  - app_s0)  : 1U;
+          -                const uint32_t core_w   = (uint32_t)(sp->out_last - sp->out_first + 1U);
+          -                const uint32_t p2_ov    = (passes == 3U && p == 2U) ? ((sp->is_first ? 0U : 26U) + (sp->is_last ? 0U : 26U)) : 0U;
+          -                const uint32_t p2_w     = (passes == 3U && p == 2U && iw > p2_ov) ? (iw - p2_ov) : core_w;
+          -                const uint32_t p2_ext_l = (passes == 3U && p == 2U && p2_w > core_w) ? (p2_w - core_w) : 0U;
+          -                const uint32_t disp_len_c = (disp_len > 1U) ? (disp_len >> 1) : 1U;
+          -                const uint32_t vid_len_c  = (vid_len  > 1U) ? (vid_len  >> 1) : 1U;
+          -                const uint32_t app_len_c  = (app_len  > 1U) ? (app_len  >> 1) : 1U;
+          -
+          -                if (vid_on || passes == 3U) {
+          -                    const uint32_t vl = vid_on ? vid_len : core_w;
+          -                    const uint32_t vlc = vid_on ? vid_len_c : (core_w >> 1);
+          -                    st->cropStripe[6U].enable = 1; st->cropStripe[6U].lastOut = (int16_t)(vl - 1U);
+          -                    st->cropStripe[7U].enable = 1; st->cropStripe[7U].lastOut = (int16_t)(vlc - 1U);
+          -                    if (passes == 3U && p < 2U) {
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y], core_w, core_w, 0U, 0U, core_w, 0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C], core_w, core_w, 0U, 0U, core_w, 0U);
+          -                    } else if (passes == 3U && p == 2U && vid_on && vid_w == pw) {
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y], core_w, core_w, 0U, 0U, core_w, 0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C], core_w, core_w >> 1, 0U, 0U, core_w >> 1, 0U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y].cropParams.firstOut = (int16_t)p2_ext_l;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y].cropParams.lastOut  = (int16_t)(p2_w - 1U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C].cropParams.firstOut = (int16_t)p2_ext_l;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C].cropParams.lastOut  = (int16_t)(p2_w - 1U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C].phase_step = 0x00400000U;
+          +            wm26_end = wm26_x0;
+          +
+          +            const uint32_t core_w = (uint32_t)(sp->out_last - sp->out_first + 1U);
+          +            if (official) {
+          +                for (uint32_t k = 0U; k < 3U; k++) {
+          +                    const uint32_t mi = kIpeScalerIdx[k], ci = kIpeScalerCrop[k];
+          +                    if (is_full && k < nsc && split.out[k][s][1] > split.out[k][s][0]) {
+          +                        ipe_fill_scaler_1d(&st->mndsStripe[mi], &st->mndsStripe[mi + 1U], &st->cropStripe[ci],
+          +                                           &st->cropStripe[ci + 1U], sc[k].step_x, (int32_t)(sc[k].x - px),
+          +                                           (int32_t)(sp->out_first - px), split.out[k][s][0], split.out[k][s][1]);
+                               } else {
+          -                        const uint32_t v_in = (passes == 3U && p == 2U && vid_on && vid_w > 0U && vl * pw / vid_w > 0U && vl * pw / vid_w <= p2_w)
+          -                                                  ? (vl * pw / vid_w)
+          -                                                  : p2_w;
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y], v_in, vl,  0U, 0U, vl,  0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C], v_in, vlc, 0U, 0U, vlc, 0U);
+          +                        ipe_fill_unscaled_1d(&st->mndsStripe[mi], &st->mndsStripe[mi + 1U], &st->cropStripe[ci],
+          +                                             &st->cropStripe[ci + 1U], core_w);
+                               }
+                           }
+          -                if (disp_on || passes == 3U) {
+          -                    const uint32_t d_out_w = disp_on ? disp_len : core_w;
+          -                    const uint32_t d_out_c = disp_on ? disp_len_c : (core_w >> 1);
+          -                    const uint32_t d_in_w  = (passes == 3U && p == 2U) ? p2_w : core_w;
+          -                    st->cropStripe[8U].enable = 1; st->cropStripe[8U].lastOut = (int16_t)(d_out_w - 1U);
+          -                    st->cropStripe[9U].enable = 1; st->cropStripe[9U].lastOut = (int16_t)(d_out_c - 1U);
+          -                    if (passes == 3U && p == 2U && (!disp_on || disp_w == pw)) {
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y], core_w, core_w, 0U, 0U, core_w, 0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C], core_w, core_w >> 1, 0U, 0U, core_w >> 1, 0U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].cropParams.firstOut = (int16_t)p2_ext_l;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].cropParams.lastOut  = (int16_t)(d_in_w - 1U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C].cropParams.firstOut = (int16_t)p2_ext_l;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C].cropParams.lastOut  = (int16_t)(d_in_w - 1U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C].phase_step = 0x00400000U;
+          -                    } else if (passes == 3U && p < 2U) {
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y], core_w, core_w, 0U, 0U, core_w, 0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C], core_w, core_w, 0U, 0U, core_w, 0U);
+          -                    } else if (passes == 3U && p == 2U && disp_w > 0U) {
+          -                        const uint32_t dw_c = (disp_w > 1U) ? (disp_w >> 1) : 1U;
+          -                        const uint64_t step_y = ((uint64_t)pw << 21) / (uint64_t)disp_w;
+          -                        const uint64_t step_c = ((uint64_t)pw << 21) / (uint64_t)dw_c;
+          -                        const uint32_t m_in0  = (sp->out_first >= p2_ext_l) ? ((uint32_t)sp->out_first - p2_ext_l) : 0U;
+          -                        const int64_t  rel_y  = (int64_t)((uint64_t)disp_s0 * step_y) - (int64_t)((uint64_t)m_in0 << 21);
+          -                        const int64_t  rel_c  = (int64_t)((uint64_t)(disp_s0 >> 1) * step_c) - (int64_t)((uint64_t)m_in0 << 21);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y], d_in_w, d_out_w, 0U, 0U, d_out_w, 0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C], d_in_w, d_out_c, 0U, 0U, d_out_c, 0U);
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].phase_init = (int32_t)rel_y;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].phase_step = (uint32_t)step_y;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C].phase_init = (int32_t)rel_c;
+          -                        st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C].phase_step = (uint32_t)step_c;
+          -                    } else {
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_Y], d_in_w, d_out_w, p2_ext_l, 0U, d_out_w, 0U);
+          -                        fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_DISP_C], d_in_w, d_out_c, p2_ext_l, 0U, d_out_c, 0U);
+          -                    }
+          +                st->cropStripe[13U].lastOut = (int16_t)(core_w - 1U);
+          +            } else if (is_full) {
+          +                const uint32_t on[3]  = { disp_on, vid_on, app_on };
+          +                const uint32_t len[3] = { (disp_s1 > disp_s0) ? (disp_s1 - disp_s0) : 1U,
+          +                                          (vid_s1  > vid_s0)  ? (vid_s1  - vid_s0)  : 1U,
+          +                                          (app_s1  > app_s0)  ? (app_s1  - app_s0)  : 1U };
+          +                for (uint32_t k = 0U; k < 3U; k++) {
+          +                    if (on[k] == 0U) continue;
+          +                    const uint32_t mi = kIpeScalerIdx[k], ci = kIpeScalerCrop[k];
+          +                    const uint32_t len_c = (len[k] > 1U) ? (len[k] >> 1) : 1U;
+          +                    const uint32_t in_w  = (k == 2U) ? len[k] : core_w;
+          +                    st->cropStripe[ci].enable = 1;      st->cropStripe[ci].lastOut      = (int16_t)(len[k] - 1U);
+          +                    st->cropStripe[ci + 1U].enable = 1; st->cropStripe[ci + 1U].lastOut = (int16_t)(len_c - 1U);
+          +                    fill_mnds_1d(&st->mndsStripe[mi],      in_w, len[k], 0U, 0U, len[k], 0U);
+          +                    fill_mnds_1d(&st->mndsStripe[mi + 1U], in_w, len_c,  0U, 0U, len_c,  0U);
+                           }
+          -                if (app_on || passes == 3U) {
+          -                    const uint32_t a_w = (passes == 3U && p == 2U) ? p2_w : (app_on ? app_len : core_w);
+          -                    st->cropStripe[10U].enable = 1; st->cropStripe[10U].lastOut = (int16_t)(a_w - 1U);
+          -                    st->cropStripe[11U].enable = 1; st->cropStripe[11U].lastOut = (int16_t)(((passes == 3U && p == 2U) ? (p2_w >> 1) : (app_on ? app_len_c : (core_w >> 1))) - 1U);
+          -                    fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_APP_Y], a_w, app_on ? app_len   : a_w, 0U, 0U, app_on ? app_len   : a_w, 0U);
+          -                    fill_mnds_1d(&st->mndsStripe[QCOM_CAM_IPE_MNDS_IDX_APP_C], a_w, app_on ? app_len_c : a_w, 0U, 0U, app_on ? app_len_c : a_w, 0U);
+          -                }
+          -                st->cropStripe[13U].lastOut = (int16_t)(((passes == 3U && p == 2U) ? p2_w : core_w) - 1U);
+          +                st->cropStripe[13U].lastOut = (int16_t)(core_w - 1U);
+                       }
+                   }
+                   stripe_cursor += ns * (uint32_t)sizeof(QcomCamIpeStripingOutStripe);
+          --- a/kernel/QcomCameraDarwin.cpp
+          +++ b/kernel/QcomCameraDarwin.cpp
+          @@ -28,7 +28,7 @@
+           #endif
+           
+           #include "QcomCameraDarwin.h"
+          -#include "QcomCamM14Replay.h"
+          +/* No M14 replay or live debug commands in the test kernel. */
+           
+           extern "C" {
+           bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));
+          @@ -65,6 +65,7 @@
+           
+           volatile int32_t native_camera_stats[16];
+           volatile int32_t native_camera_hw_stats[12];
+          +extern volatile uint32_t native_cam_lens[4][18];
+           }
+           
+           namespace {
+          @@ -1733,6 +1734,7 @@
+               if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS || !target) return -1;
+               IOLockLock(gCam.streamLock[idx]);
+               const int rc = qcom_cam_pipeline_queue_zc_target(&gCam.pipe, idx, target);
+          +    __atomic_add_fetch(&native_cam_lens[idx][rc == 0 ? 2 : 3], 1U, __ATOMIC_RELAXED);
+               IOLockUnlock(gCam.streamLock[idx]);
+               return rc;
+           }
+          @@ -1938,8 +1940,9 @@
+           {
+               if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS) return -1;
+               const int mrc = qcom_camera_set_mode(idx, mode);
+          -    if (mrc != 0) return mrc;
+          -    return qcom_camera_start(idx);
+          +    const int rc = mrc != 0 ? mrc : qcom_camera_start(idx);
+          +    __atomic_add_fetch(&native_cam_lens[idx][rc == 0 ? 0 : 1], 1U, __ATOMIC_RELAXED);
+          +    return rc;
+           }
+           
+           extern "C" void qcom_camera_stop(uint32_t idx)
+          @@ -2778,6 +2781,12 @@
+               return 0;
+           }
+           
+          +extern "C" int qcom_camera_dbg_cmd(const char *, char *out, uint32_t cap)
+          +{
+          +    if (out && cap) out[0] = 0;
+          +    return -1;
+          +}
+          +#if 0
+           /* TMP_CAMDBG: temporary live SSH MMIO/PERF/bisection helper (removed after bring-up) */
+           namespace {
+           
+          @@ -4078,3 +4087,4 @@
+               snprintf(out, cap, "usage: r|w|cfg|cfg2|iq|perf|mem|af|ae|lsc|latch|rup|sweep|ipe|q2|ipecfg|ipefp|ipebuf|iperetry|fwcdm|fwscan|fwreg|m14replay|icpinfo|icpclear|icpw|icph|icpzero|icpr|icptpw|icptph|icptpz|icptpr|icpgo\n");
+               return 0;
+           }
+          +#endif
+          --- a/kernel/FuxiAppleH16CamIn.cpp
+          +++ b/kernel/FuxiAppleH16CamIn.cpp
+          @@ -51,6 +51,7 @@
+           #include "QcomCameraDarwin.h"
+           
+           extern kmod_info_t g_kernel_kmod_info;
+          +extern volatile uint32_t native_cam_lens[4][18];
+           void fuxi_apple_h16_camin_static_init(void) __asm__("__GLOBAL__sub_I_FuxiAppleH16CamIn.cpp");
+           
+           extern uint64_t mach_absolute_time(void);
+          @@ -1420,7 +1421,10 @@
+                   }
+                   IOLockUnlock(fLock);
+           
+          -        if (!found) return;
+          +        if (!found) {
+          +            if (stream_idx < 4U) __atomic_add_fetch(&native_cam_lens[stream_idx][17], 1U, __ATOMIC_RELAXED);
+          +            return;
+          +        }
+           
+                   const IOReturn io_st = (status == 0) ? kIOReturnSuccess : kIOReturnAborted;
+                   /* Per-channel monotonic sequence counter (H16ISP FrameDoneMetaHelper 0x24ebfe4ec:
+          @@ -1462,7 +1466,12 @@
+                       px_args[px_cnt++] = job.meta_surface_id;
+                       returned++;
+                   }
+          -        (void)H16AsyncHelper::sendResult(job.px_async_ref, io_st, px_args, px_cnt);
+          +        const IOReturn notify_rc = H16AsyncHelper::sendResult(job.px_async_ref, io_st, px_args, px_cnt);
+          +        if (job.stream_idx < 4U) {
+          +            const unsigned k = notify_rc != kIOReturnSuccess ? 15U : (status ? 14U : 13U);
+          +            __atomic_add_fetch(&native_cam_lens[job.stream_idx][k], 1U, __ATOMIC_RELAXED);
+          +            if (k == 13U && job.has_meta) __atomic_add_fetch(&native_cam_lens[job.stream_idx][16], 1U, __ATOMIC_RELAXED);
+          +        }
+           
+                   if (job.has_sec && !sec_match) {
+                       io_user_reference_t sa[4] = { 0ULL, 0ULL, job.sec_surface_id, 0ULL };
+          --- a/tests/cam_darwin_host.cpp
+          +++ b/tests/cam_darwin_host.cpp
+          @@ -288,6 +288,7 @@
+               mockFireVfeBusIrq(SM8550_CAM_SPI_VFE0, SM8550_CAM_PA_VFE0, (1U << IFE780_COMP_GRP_VIDEO_FULL));
+           }
+           
+          +extern "C" volatile uint32_t native_cam_lens[4][18];
+           int main()
+           {
+               testPipelineP0UnitGuards();
+          @@ -417,6 +418,10 @@
+           
+               qcom_camera_get_hw_telemetry(&hw);
+               assert(hw.ife_frames >= 5U && hw.ipe_frames >= 5U && hw.zero_copy_done >= 5U);
+          +    const auto total = [](unsigned cam, unsigned k) { return __atomic_load_n(&native_cam_lens[cam][k], __ATOMIC_RELAXED); };
+          +    assert(total(0,0) >= 1U && total(0,2) >= 5U && total(0,4) >= 5U && total(0,5) >= 5U && total(0,7) >= 5U);
+          +    assert(total(1,2) == 0U && total(1,7) == 0U);
+          +    const uint32_t pathACompleted = total(0,7);
+               assert(hw.eis_samples >= 20U); /* 400 Hz gyro samples fused into ICA411! */
+               assert(hw.afd_hz == 50U);      /* HW RS16 AFD locked 50 Hz! */
+               assert(gMockGyroReadCalls >= 5U);
+          @@ -594,6 +599,7 @@
+               assert(verifyAllBytesEqual(surfCanary, surfBytes, 0xA5));
+               qcom_camera_stop_stream(0U);
+           
+          +    assert(total(0,0) >= 2U && total(0,7) >= pathACompleted && total(0,8) > 0U);
+               /* 7. 4-Camera Concurrency (Wide + Front + Ultra + Tele -> IFE0 + IFE1 + IFE2 + IFE_LITE!) */
+               assert(qcom_camera_start_stream(0U, QCOM_CAM_MODE_STILL_4_3_30) == 0);
+               assert(qcom_camera_start_stream(1U, QCOM_CAM_MODE_VIDEO_16_9_30) == 0);
+          @@ -602,6 +608,7 @@
+               qcom_camera_get_info(&info);
+               assert(info.rear_streaming == 1U && info.front_streaming == 1U &&
+                      info.ultra_streaming == 1U && info.tele_streaming == 1U);
+          +    for (unsigned cam = 0; cam < 4; ++cam) assert(total(cam,0) > 0U);
+               /* P0 #6: Simultaneous Wide 4:3 + Ultra 4:3 + Front + Tele fits cleanly inside 528 MiB DMA cap! */
+               assert(qcom_camera_total_dma_bytes() <= 528U * 1024U * 1024U);
+           
+          @@ -630,6 +637,7 @@
+                       assert(gDone.last_status != 0);
+                       assert(gDone.last_target.job_cookie == 0xBAD40B17ULL);
+                   }
+          +        assert(total(0,12) >= 1U && total(1,12) == 0U);
+                   assert(mockIcpPendingCount() == icpBefore); /* ZERO truncated ICP frame submitted! */
+               }
+           
+          @@ -752,15 +760,16 @@
+                   assert(smf0->frame.numPassesUsed == 3U);
+                   const auto &full_p = smf0->frame.passes[2];
+                   assert(full_p.mndsPass[0].en == 0U && full_p.mndsPass[0].output_l == 0U);
+          -        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].en == 1U &&
+          -               full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].output_l == 1080U);
+          -        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_C].en == 1U &&
+          -               full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_C].output_l == 540U);
+          -        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y].en ==
+          -                   (full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y].input_l != 2160U ? 1U : 0U) &&
+          -               full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y].output_l == 2160U);
+          -        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C].en == 1U &&
+          -               full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C].output_l == 1080U);
+          +        /* Rows behind the scaler and its crop; an odd first row costs an extra one in front of them. */
+          +        const auto rows = [&](uint32_t mnds, uint32_t crop) {
+          +            const auto &c = full_p.cropPass[crop];
+          +            assert(full_p.mndsPass[mnds].output_l >= static_cast<uint32_t>(c.lastOut + 1));
+          +            return static_cast<uint32_t>(c.lastOut - c.firstOut + 1);
+          +        };
+          +        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_Y].en == 1U && rows(QCOM_CAM_IPE_MNDS_IDX_DISP_Y, 8U) == 1080U);
+          +        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_DISP_C].en == 1U && rows(QCOM_CAM_IPE_MNDS_IDX_DISP_C, 9U) == 540U);
+          +        assert(rows(QCOM_CAM_IPE_MNDS_IDX_VIDEO_Y, 6U) == 2160U);
+          +        assert(full_p.mndsPass[QCOM_CAM_IPE_MNDS_IDX_VIDEO_C].en == 1U && rows(QCOM_CAM_IPE_MNDS_IDX_VIDEO_C, 7U) == 1080U);
+           
+                   assert(mockIcpCompleteNextFrame(0U));
+                   assert(mockIcpCompleteNextFrame(0U));
+          --- a/tests/h16_camin_zc_host.cpp
+          +++ b/tests/h16_camin_zc_host.cpp
+          @@ -440,6 +440,9 @@
+                   assert(gAsyncRecs[0].args[2] == 101ULL && gAsyncRecs[0].args[3] == 102ULL);
+               }
+           
+          +    assert(__atomic_load_n(&native_cam_lens[0][13], __ATOMIC_RELAXED) == 1U);
+          +    assert(__atomic_load_n(&native_cam_lens[0][16], __ATOMIC_RELAXED) == 1U);
+          +    assert(__atomic_load_n(&native_cam_lens[1][13], __ATOMIC_RELAXED) == 0U);
+               /* Verify 79-slot META written, pixel canary 0xA5 100% UNTOUCHED, and deferred SEL 82 completed! */
+               assert(mockGetLe32(metaSurf.desc->rawBytes() + 0x14U) > 0U); /* Slot 0 offset written in META! */
+               assert(gMetaCacheFlushes >= 1U);
+          CAMERA_STATS
+          git -C device apply - <<'CAMERA_DISPLAY'
+          --- a/package/BootProcessProbe.c
+          +++ b/package/BootProcessProbe.c
+          @@ -133,6 +133,8 @@
+           };
+           
+           struct fuxi_snap_ctx {
+          +	uint64_t camera_cpu, camera_peak;
+          +	unsigned camera_threads;
+           	uint32_t gen;
+           	unsigned procs_seen;
+           	unsigned busy_tasks;
+          @@ -323,6 +325,7 @@
+           		wr = NULL;
+           	}
+           
+          +	const bool camera_service = name && !strcmp(name, "cameracaptured");
+           	unsigned visited = 0;
+           	thread_t thread;
+           	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+          @@ -367,6 +370,11 @@
+           		}
+           
+           		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
+          +		if (camera_service && !(st & TH_IDLE)) {
+          +			ctx->camera_threads++;
+          +			ctx->camera_cpu += delta;
+          +			if (delta > ctx->camera_peak) ctx->camera_peak = delta;
+          +		}
+           		if (delta && !(st & TH_IDLE)) {
+           			struct fuxi_cpu_row crow;
+           			memset(&crow, 0, sizeof(crow));
+          @@ -470,6 +478,11 @@
+           	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
+           	    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
+           
+          +	if (gSnap.gen > 1 && gSnap.camera_threads) {
+          +		printf("[fuxi-camcpu t=%us] threads=%u total_ms=%llu top_ms=%llu\n",
+          +		    sec, gSnap.camera_threads, (unsigned long long)mach_to_ms(gSnap.camera_cpu),
+          +		    (unsigned long long)mach_to_ms(gSnap.camera_peak));
+          +	}
+           	/* Top 5 active CPU threads over the last interval (skipped on baseline gen==1) */
+           	if (gSnap.gen > 1) {
+           		for (unsigned i = 0; i < FUXI_TOP_CPU; ++i) {
+          --- a/package/CpuFreqProbe.cpp
+          +++ b/package/CpuFreqProbe.cpp
+          @@ -1057,7 +1057,11 @@
+                   const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 50u)
+                       ? 50u : prePolicy.poll_idle_ms;
+                   const uint32_t sleepMs = active ? prePolicy.poll_active_ms : idleSleepMs;
+          -        if (!prePanelOff && !active && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs) {
+          +        // During rendering, let the first new input interrupt the active poll.
+          +        // Reports in the existing boost window keep the regular sampling rate.
+          +        const bool firstInput = lastT >= boostEnd && prePolicy.thermal_pct == 100u &&
+          +            prePolicy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL && prePolicy.poll_active_ms == 8u;
+          +        if (!prePanelOff && (!active || firstInput) && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs) {
+                       const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
+                       __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
+                       if (hidActivity() != hidCount) {
+          --- a/package/LegacyDisplayProbe.cpp
+          +++ b/package/LegacyDisplayProbe.cpp
+          @@ -142,6 +142,10 @@
+           extern "C" char native_video_fw_error[6][200] __attribute__((weak_import));
+           extern "C" volatile int32_t native_camera_stats[16] __attribute__((weak_import));
+           extern "C" volatile int32_t native_camera_hw_stats[12] __attribute__((weak_import));
+          +extern "C" volatile uint32_t native_cam_lens[4][18] __attribute__((weak_import));
+          +extern "C" volatile uint32_t native_cam_flow[4][14] __attribute__((weak_import));
+          +extern "C" volatile uint32_t native_cam_ipeq[4][14] __attribute__((weak_import));
+          +extern "C" volatile uint32_t native_cpufreq_throttle[9] __attribute__((weak_import));
+           extern "C" volatile int32_t native_cam_pil_stats[8] __attribute__((weak_import));
+           extern "C" volatile int32_t native_h16_stats[16] __attribute__((weak_import));
+           struct FuxiH16DiagEntryMirror {
+          @@ -423,18 +427,47 @@
+           // Direct scanout offers only. Track idle gaps separately from animation cadence.
+           static uint64_t lastOfferUs;
+           static uint32_t offerBins[5];
+          +static uint32_t dragBins[5];
+          +static uint64_t lastContactOfferUs;
+          +// Compare adjacent accepted swaps and successful transfers with the direct
+          +// offers, without matching pointers or reading any surface data.
+          +static uint64_t contactClock[2];
+          +static uint32_t contactStages[2][3];
+          +// Cumulative intervals survive periodic reporting. Same bins at all three stages.
+          +static uint32_t gestureBins[3][5];
+          +static unsigned gestureBin(uint64_t gap) {
+          +    return gap < 6000 ? 0 : gap < 12500 ? 1 : gap < 21000 ? 2 : gap < 50000 ? 3 : 4;
+          +}
+          +static void recordContactStage(unsigned k, uint64_t now) {
+          +    const bool down = __atomic_load_n(&native_touch_contacts, __ATOMIC_RELAXED) != 0u;
+          +    const uint64_t old = __atomic_exchange_n(&contactClock[k], down ? now : 0ull, __ATOMIC_RELAXED);
+          +    if (!down || !old || old >= now) return;
+          +    const uint64_t gap = now - old;
+          +    const unsigned bin = gap < 21000u ? 0u : gap < 50000u ? 1u : 2u;
+          +    __atomic_fetch_add(&contactStages[k][bin], 1u, __ATOMIC_RELAXED);
+          +    __atomic_fetch_add(&gestureBins[k*2][gestureBin(gap)], 1u, __ATOMIC_RELAXED);
+          +}
+           static void recordOffer(uint64_t now) {
+               uint64_t prev = __atomic_load_n(&lastOfferUs, __ATOMIC_RELAXED);
+               if (now <= prev || !__atomic_compare_exchange_n(&lastOfferUs, &prev, now, false,
+          -                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED) || !prev) return;
+          +                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+          +    // A gap is counted here only when both adjacent offers report finger contact.
+          +    const bool contact = __atomic_load_n(&native_touch_contacts, __ATOMIC_RELAXED) != 0u;
+          +    const uint64_t last = __atomic_exchange_n(&lastContactOfferUs, contact ? now : 0ull, __ATOMIC_RELAXED);
+          +    if (!prev) return;
+               const uint64_t gap = now - prev;
+          -    unsigned bin = gap < 6000 ? 0 : gap < 12500 ? 1 : gap < 21000 ? 2 : gap < 50000 ? 3 : 4;
+          +    const unsigned bin = gestureBin(gap);
+               __atomic_fetch_add(&offerBins[bin], 1u, __ATOMIC_RELAXED);
+          +    if (contact && last == prev) {
+          +        __atomic_fetch_add(&dragBins[bin], 1u, __ATOMIC_RELAXED);
+          +        __atomic_fetch_add(&gestureBins[1][bin], 1u, __ATOMIC_RELAXED);
+          +    }
+           }
+           
+           void native_legacy_swap_stage(unsigned stage) {
+               const uint64_t now = probeNowUs();
+               if (stage == 1) recordOffer(now);
+          +    else if (stage == 0 || stage == 2) recordContactStage(stage >> 1, now);
+               uint32_t total = swapEventCount;
+               if (stage == 0) {
+                   SwapEvent &e = swapEvents[total % 64];
+          @@ -767,6 +800,25 @@
+                   for (unsigned i=0; i<5; ++i) bins[i] = __atomic_exchange_n(&offerBins[i], 0u, __ATOMIC_RELAXED);
+                   printf("[fuxi-cadence t=%us] hz=%u offers=%u/%u/%u/%u/%u\n",
+                          sec, vsyncHz, bins[0], bins[1], bins[2], bins[3], bins[4]);
+          +        uint32_t touchBins[5];
+          +        for (unsigned i=0; i<5; ++i) touchBins[i] = __atomic_exchange_n(&dragBins[i], 0u, __ATOMIC_RELAXED);
+          +        printf("[fuxi-touch-gap t=%us] pairs=%u/%u/%u/%u/%u\n", sec,
+          +               touchBins[0], touchBins[1], touchBins[2], touchBins[3], touchBins[4]);
+          +        for (unsigned j=0; j<3; ++j) {
+          +            unsigned v[5];
+          +            for (unsigned k=0; k<5; ++k) v[k]=__atomic_load_n(&gestureBins[j][k], __ATOMIC_RELAXED);
+          +            printf("[fuxi-gesture t=%us] stage=%u pairs=%u/%u/%u/%u/%u\n", sec,j,v[0],v[1],v[2],v[3],v[4]);
+          +        }
+          +        unsigned stg[2][3];
+          +        for (unsigned j=0; j<2; ++j) for (unsigned k=0; k<3; ++k)
+          +            stg[j][k] = __atomic_exchange_n(&contactStages[j][k], 0u, __ATOMIC_RELAXED);
+          +        printf("[fuxi-stages t=%us] accept=%u/%u/%u transfer=%u/%u/%u\n",
+          +               sec, stg[0][0], stg[0][1], stg[0][2], stg[1][0], stg[1][1], stg[1][2]);
+          +        if (&native_cpufreq_throttle) {
+          +            printf("[fuxi-cpu-vote t=%us] low/busy=%u/%u %u/%u %u/%u\n", sec,
+          +                   native_cpufreq_throttle[1], native_cpufreq_throttle[0], native_cpufreq_throttle[4],
+          +                   native_cpufreq_throttle[3], native_cpufreq_throttle[7], native_cpufreq_throttle[6]);
+          +        }
+                   printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u boot=%u ubwc=%u/%u layers=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d+%d/%d) | bl=%d(pwr=%u dbv=%d tx=%d/%d rc=%d mdp=%dus st0=%x)\n",
+                          sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
+                          native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
+          @@ -988,6 +1040,35 @@
+                                  &native_audio_service ? (int)native_audio_service[1] : 0,
+                                  &native_mic_stats ? (int)native_mic_stats[0] : -1,
+                                  &native_mic_capture ? (int)native_mic_capture[3] : 0);
+          +            }
+          +            if (&native_cam_lens) {
+          +                unsigned run[9] = {};
+          +                for (unsigned cam = 0; cam < 4; ++cam) {
+          +                    unsigned n[18];
+          +                    for (unsigned k = 0; k < 18; ++k) {
+          +                        n[k] = __atomic_load_n(&native_cam_lens[cam][k], __ATOMIC_RELAXED);
+          +                        if (k < 9) run[k] += n[k];
+          +                    }
+          +                    if (n[0] || n[1] || n[2] || n[3] || n[4] || n[5] || n[6]) {
+          +                        printf("[fuxi-lens t=%us] sensor=%u start=%u/%u queue=%u/%u ife=%u ipe=%u/%u zc=%u/%u last=%#x busy=%u empty=%u submit_err=%u notify=%u/%u/%u meta=%u orphan=%u\n",
+          +                               sec, cam, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10],
+          +                               n[11], n[12], n[13], n[14], n[15], n[16], n[17]);
+          +                        if (&native_cam_ipeq) {
+          +                            unsigned q[14];
+          +                            for (unsigned j=0; j<14; ++j) q[j]=__atomic_load_n(&native_cam_ipeq[cam][j], __ATOMIC_RELAXED);
+          +                            printf("[fuxi-ipeq t=%us] sensor=%u jobs=%u/%u/%u peak_ms=%u/%u old=%u rings=%u/%u/%u/%u in=%ux%u out=%ux%u\n",
+          +                                   sec,cam,q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7],q[8],q[9],q[10],q[11],q[12],q[13]);
+          +                        }
+          +                        if (&native_cam_flow) {
+          +                            unsigned f[14];
+          +                            for (unsigned j=0; j<14; ++j) f[j]=__atomic_load_n(&native_cam_flow[cam][j], __ATOMIC_RELAXED);
+          +                            printf("[fuxi-flow t=%us] sensor=%u block=%u/%u/%u miss=%u hold=%u/%u/%u arm=%u/%u/%u/%u rup=%u/%u dup=%u\n",
+          +                                   sec, cam, f[0], f[1], f[2], f[3], f[4], f[5], f[10], f[12], f[6], f[7], f[13], f[8], f[9], f[11]);
+          +                        }
+          +                    }
+          +                }
+          +                printf("[fuxi-cam-total t=%us] start=%u/%u queue=%u/%u ife=%u ipe=%u/%u zc=%u/%u\n",
+          +                       sec, run[0], run[1], run[2], run[3], run[4], run[5], run[6], run[7], run[8]);
+                       }
+                       if (&native_camera_stats || &native_uvc_stats || &native_flash_stats) {
+                           printf("[fuxi-cam t=%us] cam=%d(%d/%d/%d/%d) id=%#x/%#x perr=%d/%d rpmh=%#x fr=%d/%d | uvc=%u p=%u d=%u ep=%u c=%u pr=%u/%u f=%u | flash=%d ppid=%#x apid=%d lvl=%d ma=%d st=%#x\n",
+          CAMERA_DISPLAY
+          echo "4192069052d607f4b350b30e3f43ca1c5028f4a86bc8d622ebfed2391bad4fc9  $cam/include/QcomCamPipeline.h" | shasum -a 256 -c -
+          echo "fd15284d687bf2ee924a53ec9c2970bf4349c1f6e74565d468ca82705b5b91fb  $cam/include/QcomCamIpeBps.h" | shasum -a 256 -c -
+          echo "771600eaca76b52893420d05e4dd0b739e3441db6f298493948b6e108cbcffb5  $cam/src/QcomCamPipeline.c" | shasum -a 256 -c -
+          echo "00d2e7d16746b400466ee2aec80ca4a8eb87168baed8d11a1207a3a7a82e62a2  $cam/src/QcomCamIpeBps.c" | shasum -a 256 -c -
+          echo "58dab8ffb5d6bfecba9471bbc150ce80efc016c5483570c758b0c2b216b9a34d  $cam/kernel/QcomCameraDarwin.cpp" | shasum -a 256 -c -
+          echo "0634f0d4777b9caae660e360f5b3d3ea9a58ac9ac3e2f639e6e6d9c47b1fca2b  $cam/kernel/FuxiAppleH16CamIn.cpp" | shasum -a 256 -c -
+          echo "49ee007379b427fdd92dee9bbe27eea29cbff4c16fb6d6019f34f9709a82ef57  $cam/tests/cam_darwin_host.cpp" | shasum -a 256 -c -
+          echo "6ecb205c0f00599878a26ec0ef179e699dd1e94987a6b54c22d16a4de8d9052f  $cam/tests/h16_camin_zc_host.cpp" | shasum -a 256 -c -
+          echo "37ac8c3d465420b64328a4db6e0902f823eedc5513def5188fa01a90fb27f401  device/package/BootProcessProbe.c" | shasum -a 256 -c -
+          echo "ada5aebbc1285098782fb604af44aac3af11b58ffafe8c0bc384fa1dbcbbd285  device/package/CpuFreqProbe.cpp" | shasum -a 256 -c -
+          echo "aae7c9633ea04c30bf79cba6364eec23b212ba31dae0202e1f15c7da4b2a9a6d  device/package/LegacyDisplayProbe.cpp" | shasum -a 256 -c -
+          clang -O1 -std=c11 -I"$cam/include" -fsanitize=address,undefined -fno-sanitize-recover=all "$cam/tests/h16_camin_abi_host.c" "$cam"/src/*.c -o "$RUNNER_TEMP/h16"
+          "$RUNNER_TEMP/h16"
+          test "$(tail -n 1 device/patches/xnu/series)" = fuxi-bounded-upl.patch
+          cat > device/patches/xnu/fuxi-bind224.patch <<'BINDFS'
+          --- a/bsd/miscfs/bindfs/bind_vnops.c
+          +++ b/bsd/miscfs/bindfs/bind_vnops.c
+          @@ -76,6 +76,9 @@
+           #include <sys/vnode_internal.h>
+           #include <sys/xattr.h>
+           #include <sys/ubc.h>
+          +#if DEVELOPMENT || DEBUG
+          +#include <vm/vm_pageout.h>
+          +#endif
+           #include <sys/types.h>
+           #include <sys/dirent.h>
+           
+          @@ -506,6 +509,73 @@
+           	return error;
+           }
+           
+          +#if DEVELOPMENT || DEBUG
+          +/* Fuxi: the whole UPL could not fit in the kernel map. Page-in owns a
+          + * single ordinary UPL. Map only the page we are filling and let the
+          + * original caller perform the single commit/abort decision. */
+          +static int
+          +fuxi_bind_read_pages(struct vnop_pagein_args *ap, vnode_t lvp, uio_t auio,
+          +    user_ssize_t *remaining)
+          +{
+          +	upl_t upl = ap->a_pl;
+          +	const size_t page = PAGE_SIZE;
+          +	const size_t start = ap->a_pl_offset;
+          +	const size_t len = ap->a_size;
+          +	off_t end;
+          +	if (!len || (start | len) & PAGE_MASK || ap->a_f_offset < 0 ||
+          +	    __builtin_add_overflow(ap->a_f_offset, len, &end) ||
+          +	    upl_get_internal_vectorupl(upl) != NULL ||
+          +	    start > upl_get_size(upl) || len > upl_get_size(upl) - start) {
+          +		return EIO;
+          +	}
+          +	off_t size = ubc_getsize(lvp);
+          +	if (size != ubc_getsize(ap->a_vp)) {
+          +		(void)ubc_setsize(ap->a_vp, size);
+          +	}
+          +	*remaining = (user_ssize_t)len;
+          +	int error = 0;
+          +	for (size_t pos = 0; pos < len; pos += page) {
+          +		vm_offset_t addr = 0;
+          +		kern_return_t kr = ubc_upl_map_range(upl, start + pos, page, VM_PROT_DEFAULT, &addr);
+          +		if (kr != KERN_SUCCESS) {
+          +			error = EIO;
+          +			break;
+          +		}
+          +		/* The range address already includes the UPL offset. */
+          +		user_ssize_t left = (user_ssize_t)page;
+          +		if (*remaining == (user_ssize_t)(len - pos)) {
+          +			uio_reset(auio, ap->a_f_offset + (off_t)pos, UIO_SYSSPACE, UIO_READ);
+          +			error = uio_addiov(auio, (user_addr_t)addr, page);
+          +			if (!error) {
+          +				error = VNOP_READ(lvp, auio, (ap->a_flags & UPL_IOSYNC) ? IO_SYNC : 0, ap->a_context);
+          +				left = uio_resid(auio);
+          +				if (left < 0 || left > (user_ssize_t)page) {
+          +					error = EIO;
+          +				}
+          +			}
+          +		}
+          +		if (!error) {
+          +			*remaining -= (user_ssize_t)page - left;
+          +			if (left) {
+          +				bzero((void *)(addr + page - (size_t)left), (size_t)left);
+          +			}
+          +		}
+          +		kr = ubc_upl_unmap_range(upl, start + pos, page);
+          +		if (kr != KERN_SUCCESS) {
+          +			panic("bindfs_pagein: range unmap failed (%d)", kr);
+          +		}
+          +		if (error) {
+          +			break;
+          +		}
+          +	}
+          +	static unsigned int reports;
+          +	if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 4u) {
+          +		printf("[fuxi-bind224] bytes=%lu err=%d\n", (unsigned long)len, error);
+          +	}
+          +	return error;
+          +}
+          +#endif
+          +
+           /* relies on v1 paging */
+           static int
+           bindfs_pagein(struct vnop_pagein_args * ap)
+          @@ -541,6 +611,13 @@
+           		}
+           
+           		kret = ubc_upl_map(upl, &ioaddr);
+          +#if DEVELOPMENT || DEBUG
+          +		if (kret == KERN_NO_SPACE) {
+          +			error = fuxi_bind_read_pages(ap, lvp, auio, &bytes_remaining);
+          +			uio_free(auio);
+          +			goto exit_no_unmap;
+          +		}
+          +#endif
+           		if (KERN_SUCCESS != kret) {
+           			panic("bindfs_pagein: ubc_upl_map() failed with (%d)", kret);
+           		}
+          BINDFS
+          echo "d0c906ffa7b2eca7949dcac437817c86080f098e5355cca3c0a21b83198b7db9  device/patches/xnu/fuxi-bind224.patch" | shasum -a 256 -c -
+          echo fuxi-bind224.patch >> device/patches/xnu/series
+          cd device/package
+          for t in thermallevel thermal_policy fuxi_hid_thermal fuxi_adc5 battery_snapshot; do
+            objects=()
+            if [ "$t" = battery_snapshot ]; then objects+=(ShengBattmgr.c); fi
+            clang -O1 -std=c11 -I. -fsanitize=address,undefined -fno-sanitize-recover=all "tests/${t}_host.c" "${objects[@]}" -o "$RUNNER_TEMP/$t"
+            "$RUNNER_TEMP/$t"
+          done
+      - name: Apply experimental 24 GiB and 512 GB configuration to build directories
+        shell: python3 {0}
+        run: |
+          """Apply only to clean checkouts at the pinned revisions. No device access."""
+          from pathlib import Path
+          import re, tomllib
+
+          def edit(path, *changes):
+              p=Path(path)
+              s=p.read_text(encoding='utf-8')
+              for old,new in changes:
+                  if s.count(old)!=1:
+                      raise ValueError((p,old))
+                  s=s.replace(old,new)
+              p.write_text(s,encoding='utf-8',newline='\n')
+
+          edit('device/board.toml',('12+256GB','24+512GB experimental'),
+               ('first_lba = 3110976','first_lba = 65610496'),
+               ('last_lba = 62165000','last_lba = 124330751'),
+               ('LUN 0 userdata partition','LUN 0 unixnu partition'),
+               ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','65610496, 124330751, 4096'),
+               ('Unexpected 12+256GB','Unexpected 24+512GB'))
+          sh=Path('device/scripts/package.sh')
+          s=sh.read_text()
+          s=s[:s.index('case "$RAM_RAW" in')] + '''case "$RAM_RAW" in
+            24|24gb|24GB) RAM_LABEL="24gb"; RAM_TARGETS=(24) ;;
+            *) echo "This experimental checkout requires --ram 24gb" >&2; exit 2 ;;
+          esac
+          ''' + s[s.index('PRIMARY_RAM_GB='):]
+          s=s.replace('12gb|8gb|all','24gb').replace('12gb','24gb').replace('24gb, 8gb, or all','24gb')
+          sh.write_text(s,newline='\n')
+          dts=Path('device/dts/fuxi.dts')
+          s=dts.read_text()
+          s=s[:s.index('// Xiaomi 13,')] + '''// Xiaomi 13, 24 GiB modification. Keep the original XNU window.
+          ''' + s[s.index('/ {'):]
+          s=s[:s.index('    // Single contiguous')] + '''    // Android System RAM 0x8c0000000..0xdffffefff includes this 8 GiB window.
+                  ''' + s[s.index('reg = <0x8 0xc0004000'):]
+          dts.write_text(s,newline='\n')
+          port=Path('device/porting.toml')
+          areas=port.read_text().split('[[area]]')
+          for i,section in enumerate(areas):
+              if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
+                  section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
+                  areas[i]=section.replace('limits = [','limits = ["Experimental 8 GiB XNU window. Requires separate unixnu 65610496..124330751. Stock 32-entry GPT is full. No device boot verified.", ')
+          port.write_text('[[area]]'.join(areas),newline='\n')
+          for p in ('device/porting.toml','device/board.toml'):
+              tomllib.loads(Path(p).read_text())
+
+          base=Path('uefi-fuxi/Platforms/Xiaomi/fuxiPkg')
+          mm=base/'Library/MemoryMapLib'
+          edit(base/'fuxi.dsc',('!if $(FUXI_RAM_GB) == 16','''!if $(FUXI_RAM_GB) == 24
+            *_*_AARCH64_CC_FLAGS = -DFUXI_24GB_MEMORY_MAP=1
+          !elseif $(FUXI_RAM_GB) == 16'''),('8, 12, or 16','8, 12, 16, or 24'))
+          edit(mm/'MemoryMapLib.c',
+               ('defined(FUXI_16GB_MEMORY_MAP)) > 1','defined(FUXI_16GB_MEMORY_MAP) + defined(FUXI_24GB_MEMORY_MAP)) > 1'),
+               ('#error "Select at most one of FUXI_8GB_MEMORY_MAP, FUXI_12GB_MEMORY_MAP, or FUXI_16GB_MEMORY_MAP"','#error "Select at most one FUXI memory map"'),
+               ('#if defined(FUXI_16GB_MEMORY_MAP)','''#if defined(FUXI_24GB_MEMORY_MAP)
+          // Conservative fallback: omit the small disjoint low segment. Keep only
+          // the original XNU handoff capacity in the measured 21 GiB upper bank.
+          #define FUXI_BANK1_LOW_SIZE   0x35B00000ULL
+          #define FUXI_BANK1_HIGH_SIZE  0x200200000ULL
+          #elif defined(FUXI_16GB_MEMORY_MAP)'''),
+               ('if (HighMaxEnd > 0xB00000000ULL) {','''if (HighMaxEnd == 0xE00000000ULL) {
+              Bank1LowEnd = 0x8B5B00000ULL; // 24 GiB, exclude gap and second low segment
+            } else if (HighMaxEnd > 0xB00000000ULL) {'''))
+          edit(mm/'Test/test_memory_map.py',
+               ("    skus = [","""    skus = [
+                  (24, '-DFUXI_24GB_MEMORY_MAP=1', 0x35B00000, 0x8B5B00000, 0x540000000, 0xE00000000, 0xDFA000000),"""),
+               ('            res_nodes = [','''            if ram_gb == 24:
+                          mem_ranges[-1:] = [(0x8C0000000,0x140000000), (0xA00000000,0x400000000), (0x8B5D00000,0x1E00000)]
+                          assert any(d.Address == 0x880000000 and d.Length == low_sz for d in static_descs)
+                          assert any(d.Address == 0x8C0000000 and d.Length == 0x200200000 for d in static_descs)
+                      res_nodes = ['''),
+               ('            validate_no_overlaps(dyn_descs)','''            validate_no_overlaps(dyn_descs)
+                      if ram_gb == 24:
+                          assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address+d.Length > low_end for d in dyn_descs)'''),
+               ("'-fsanitize=undefined', '-fno-sanitize-recover=all'", "'-fsanitize=undefined', '-fsanitize-trap=undefined'"))
+
+      - name: Require the separate 224 GiB unixnu partition, with no Android fallback
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          import subprocess, tomllib
+          ufs=Path("device/drivers/ShengUfs")
+          assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=ufs,text=True).strip()=="d9cdb02ce0f9a601224612cbbc791dc71c101801"
+          geometry=tomllib.loads(Path("device/board.toml").read_text())["userdata"]
+          assert geometry == dict(first_lba=65610496,last_lba=124330751,lba_bytes=4096)
+          src=ufs/"RootLayout.h"
+          s=src.read_text()
+          old='static const char wanted[] = "userdata";'
+          marker='  gRootDiagnostic.first = layout->userdataFirst;'
+          assert s.count(old)==s.count(marker)==1
+          s=s.replace(old,'static const char wanted[] = "unixnu";')
+          s=s.replace(marker,'''  if (layout->userdataFirst != 65610496ULL || layout->userdataLast != 124330751ULL) {
+              *why = "unexpected unixnu bounds";
+              return false;
+            }
+          '''+marker)
+          src.write_text(s.replace("userdata partition","unixnu partition"))
+          gen=Path("UniXNU/scripts/unixnu/userdata.py")
+          s=gen.read_text()
+          assert s.count("fastboot flash userdata ")==1
+          gen.write_text(s.replace("fastboot flash userdata ","DO NOT FLASH: offline unixnu candidate "))
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Align board with pinned component interfaces
+        run: |
+          set -euo pipefail
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/patches/xnu/series b/patches/xnu/series
+          --- a/patches/xnu/series
+          +++ b/patches/xnu/series
+          @@ -21,8 +21,7 @@
+           fuxi-appsync-runtime.patch
+           fuxi-apple-auth-store-mount.patch
+           fuxi-apple-auth-store-inject.patch
+          -fuxi-csops-entitlements-teamid.patch
+          -fuxi-vm-apple-protect-decrypt-err.patch
+          +# Already listed byte-for-byte in the arm64e profile at UniXNU 1fdfbc5.
+           fuxi-vmm-present-proc-filter.patch
+           fuxi-virtual-timebase-24m.patch
+           fuxi-window-memory-excluded-ranges.patch
+          FUXIPATCH
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/package/HidInputProbe.cpp b/package/HidInputProbe.cpp
+          --- a/package/HidInputProbe.cpp
+          +++ b/package/HidInputProbe.cpp
+          @@ -32,4 +32,3 @@
+           extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind);
+           extern "C" IOService *qcom_qsh_als_hid_allocate(void);
+          -extern "C" IOService *qcom_qsh_compass_hid_allocate(uint32_t usage);
+           extern "C" void qcom_qsh_stamp_proximity_driver(IOService *proxDevice);
+          @@ -354,3 +353,4 @@
+                                   unsigned sensorIndex = 0;
+          -                        static const int kSensorKinds[] = {0, 1, 2, 4, 6};
+          +                        // QcomQshSensors 6fd6328 exposes compass as the kind 7 IOHIDDevice.
+          +                        static const int kSensorKinds[] = {0, 1, 2, 4, 6, 7};
+                                   unsigned sensorsUp = 0;
+          @@ -378,17 +378,3 @@
+                                   }
+          -                        unsigned compassUp = 0;
+          -                        static const uint32_t kCompassUsages[] = {8u, 4u};
+          -                        for (uint32_t cu : kCompassUsages) {
+          -                            IOService *cmp = qcom_qsh_compass_hid_allocate(cu);
+          -                            bool cmpOk = cmp && cmp->metaCast("IOHIDEventService") && cmp->init() &&
+          -                                         platform && cmp->attach(platform) && cmp->start(platform);
+          -                            if (cmpOk) {
+          -                                compassUp++;
+          -                                sensorsUp |= 1u << 7;
+          -                            } else if (cmp) {
+          -                                if (platform) cmp->detach(platform);
+          -                                OSSafeReleaseNULL(cmp);
+          -                            }
+          -                        }
+          -                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u compass=%u)\n", sensorsUp, alsOk ? 1u : 0u, compassUp);
+          +                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u)\n", sensorsUp, alsOk ? 1u : 0u);
+                                   IOSleep(1000);
+          FUXIPATCH
+          git -C device/drivers/FuxiFtsTouch apply - <<'FUXIPATCH'
+          diff --git a/FuxiTouchProbe.cpp b/FuxiTouchProbe.cpp
+          --- a/FuxiTouchProbe.cpp
+          +++ b/FuxiTouchProbe.cpp
+          @@ -28,3 +28,4 @@
+           extern "C" void fuxi_hid_send_wake_pulse(void);
+          +extern "C" { volatile uint32_t fuxi_ttw_enabled = 1u; }
+           extern "C" void fuxi_cpufreq_wake(void);
+           extern "C" void fuxi_gpu_dcvs_wake(void);
+          @@ -524,3 +525,4 @@
+                           publish(s, n, pts, false);
+          -            } else if (ttwAct == FUXI_TTW_WAKE) {
+          +            } else if (ttwAct == FUXI_TTW_WAKE &&
+          +                       __atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[fuxi-touch] tap-to-wake #%u at raw=(%d,%d)\n",
+          FUXIPATCH
+          git -C device/drivers/QcomQshSensors apply - <<'FUXIPATCH'
+          diff --git a/fuxi_sensors.c b/fuxi_sensors.c
+          --- a/fuxi_sensors.c
+          +++ b/fuxi_sensors.c
+          @@ -93,4 +93,6 @@
+           static const char kMagBiasDir[] = "/private/var/db";
+           static const char kMagBiasPath[] = "/private/var/db/fuxi-mag-bias.bin";
+          +
+          +volatile uint32_t fuxi_rtw_enabled = 1u;
+ 
+           static uint64_t
+          @@ -267,3 +269,4 @@
+                   } else if (s->kind == PaganiSensorAccel) {
+          -            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL))) {
+          +            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL)) &&
+          +                __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
+          FUXIPATCH
+      - name: Use the runner LLVM utilities and Xcode SDK
+        run: |
+          set -euo pipefail
+          df -h .
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          prefix="$(brew --prefix llvm@20)"
+          test -x "$prefix/bin/llvm-objcopy"
+          bridge="$RUNNER_TEMP/llvm-tools"
+          mkdir -p "$bridge"
+          export REAL_BREW="$(command -v brew)"
+          for t in unifdef bison dtc mtools; do
+            if [ "$t" = unifdef ] && command -v unifdef; then continue; fi
+            brew list --versions "$t" >/dev/null || brew install "$t"
+          done
+          # Intel hosts already have lz4 and xz. Test the bottled utility
+          # before fetching firmware, without rebuilding CMake just for lz4.
+          if ! brew list --versions erofs-utils >/dev/null; then
+            brew list --versions lz4 xz
+            brew install --force-bottle --ignore-dependencies erofs-utils
+          fi
+          export PATH="$(brew --prefix erofs-utils)/bin:$(brew --prefix erofs-utils)/sbin:$PATH"
+          command -v mcopy
+          fsck.erofs -V
+          cat > "$bridge/brew" <<'SCRIPT'
+          #!/bin/bash
+          if [[ "$*" == "--prefix llvm" ]]; then echo "$LLVM_PREFIX"; exit 0; fi
+          exec "$REAL_BREW" "$@"
+          SCRIPT
+          chmod +x "$bridge/brew"
+          for t in llvm-objcopy llvm-ar llvm-nm llvm-ranlib; do ln -s "$prefix/bin/$t" "$bridge/$t"; done
+          echo "REAL_BREW=$REAL_BREW" >> "$GITHUB_ENV"
+          echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$bridge" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/sbin" >> "$GITHUB_PATH"
+          for t in ninja cmake clang dtc unifdef; do command -v "$t"; done
+          xcrun clang --version
+      - name: Prepare pinned public dependencies for the kernel only
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 scripts/download-fuxi-firmware.py --device "$PWD"
+          python3 scripts/extract-fuxi-firmware.py --device "$PWD" --delete-archive
+          echo 'c6e6297e05dd3e97d65fa230d9a19064a6a387fec9628246ef819ff480efa282  .cache/firmware/fuxi/a740_zap.mbn' | shasum -a 256 -c -
+          df -h .
+      - name: Check official age release
+        run: |
+          curl --fail --location --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz -o age.tar.gz
+          echo '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  age.tar.gz' | shasum -a 256 -c -
+          tar -xzf age.tar.gz age/age
+          ./age/age --version
+      - name: Configure fuxi from existing installation
+        working-directory: UniXNU
+        run: python3 unixnu defconfig fuxi_defconfig -D ../device --os "$OS_PROFILE"
+      - name: Bind the existing Data identifier
+        shell: python3 {0}
+        env:
+          PAIRED_VOLUME: ${{ secrets.FUXI224_DATA_UUID }}
+        run: |
+          import os,re,pathlib,uuid
+          value=os.environ.get('PAIRED_VOLUME','')
+          if not re.fullmatch('[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}',value) or not uuid.UUID(value).int:
+              raise SystemExit('Require a nonzero, uppercase paired Data UUID')
+          cfg=pathlib.Path(os.environ['WORK_DIR'])/'.config'
+          s,n=re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$', 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="'+value+'"', cfg.read_text(), flags=re.M)
+          if n!=1: raise SystemExit('Unexpected board configuration')
+          cfg.write_text(s)
+      - name: Build XNU with stock prelink checks and encrypt only the kernel
+        working-directory: UniXNU
+        env:
+          FUXI_RAM_GB: "24"
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: native
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$GITHUB_WORKSPACE/$WORK_DIR"
+          if ! python3 -u unixnu build kernel -D ../device --os "$OS_PROFILE" -j 3 > "$RUNNER_TEMP/power-build.log" 2>&1; then
+            python3 - "$out" "$RUNNER_TEMP/power-build.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          for path in [Path(sys.argv[2]), *sorted((Path(sys.argv[1])/'logs').glob('*.log'))]:
+              if not path.is_file(): continue
+              errors=[]
+              with path.open(errors='replace') as log:
+                  for line in log:
+                      if re.search(r'error:|undefined symbols|prelink.*failed|^ld: |exception:|No such file|error [12]$',line,re.I):
+                          errors.append(re.sub(r'[0-9A-Fa-f-]{16,}', '[redacted]',line.strip())[:220])
+              for line in errors[-4:]: print('build |',line)
+          PY
+            exit 1
+          fi
+          cmp ../device/drivers/ShengUfs/RootLayout.h "$out/tree/drivers/ShengUfs/RootLayout.h"
+          python3 - "$out/tree/build/fuxi-touch-hid/fuxi-camera/c" <<'CAMCHECK'
+          import hashlib,json,pathlib,sys
+          out=pathlib.Path(sys.argv[1])
+          report=json.loads((out/'report.json').read_text())
+          for name in ('FuxiAppleH16Abi', 'QcomCamPipeline', 'QcomCamIcpHfi', 'QcomCamIfe780', 'QcomCamSmmu', 'QcomCamIsp', 'QcomCamIpeBps', 'QcomCamFocus'):
+              src=pathlib.Path('../device/drivers/FuxiCamera/src',name+'.c')
+              obj=out/(name+'.o')
+              hashes=[v for k,v in report['source'].items() if pathlib.Path(k).name==src.name]
+              if hashes!=[hashlib.sha256(src.read_bytes()).hexdigest()] or report['objects'][obj.name]!=hashlib.sha256(obj.read_bytes()).hexdigest():
+                  raise SystemExit('Camera source or object mismatch: '+name)
+          CAMCHECK
+          cd "$out"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          config=Path('.config').read_text()
+          uid=re.findall(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="([A-F0-9-]{36})"$',config,re.M)
+          if len(uid)!=1 or not int(uid[0].replace('-',''),16): raise SystemExit('Bad volume configuration')
+          kernel=Path('kernel/kernel.macho').read_bytes()
+          if b'[fuxi-ipeq ' not in kernel or b'[fuxi-gesture ' not in kernel or b'[fuxi-flow ' not in kernel or b'[fuxi-stages ' not in kernel or b'[fuxi-camcpu ' not in kernel or b'[fuxi-lens ' not in kernel or b'[fuxi-touch-gap ' not in kernel or b'[fuxi-cpu-vote ' not in kernel or b'[fuxi-cam-total ' not in kernel or b'[fuxi-bind224]' not in kernel or b'[fuxi-cadence ' not in kernel or uid[0].encode() not in kernel.upper() or b'[fuxi-snap-bat ' not in kernel: raise SystemExit('Kernel verification failed')
+          PY
+          shasum -a 256 kernel/kernel.macho kernel/kernel.json > SHA256SUMS
+          tar -cf - SHA256SUMS kernel/kernel.macho kernel/kernel.json | "$GITHUB_WORKSPACE/age/age" -r age1g30vvmdns69cfn9f7sm3qmaf2ld9lam7h26jyn7lewdshzzh0d0skeunvv -o "$GITHUB_WORKSPACE/fuxi-ipe.tar.age"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fuxi-ipe224-kernel-encrypted
+          path: fuxi-ipe.tar.age
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
