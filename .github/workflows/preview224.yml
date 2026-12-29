@@ -1,0 +1,827 @@
+name: fuxi preview224 paired XNU
+on:
+  push:
+    branches: [fuxi-24gb-512gb]
+    paths: [.github/workflows/preview224.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  power:
+    if: github.repository == 'Anonymous89757/UniXNU-fuxi' && github.ref == 'refs/heads/fuxi-24gb-512gb'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+      WORK_DIR: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: d5f8031fd580f62348c37eae023348108bd29ff8
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/UniXNU
+          ref: 1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/uefi-fuxi
+          ref: 979056a2c273549ba3bb467cf479e942b99b6055
+          path: uefi-fuxi
+          submodules: false
+          clean: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: backport
+          sparse-checkout: |
+            patches/Fuxi224-power.patch
+            patches/Fuxi224-memory.patch
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          repository: UniXNU/FuxiCamera
+          ref: 10219caa6c2d1bec06a52a5189052b13ed7ac4de
+          path: camera-donor
+      - name: Verify backport against the original board revision
+        shell: bash
+        run: |
+          set -eo pipefail
+          patch="$GITHUB_WORKSPACE/backport/patches/Fuxi224-power.patch"
+          echo "8e7d0a9bd5d38b026704c39d39b4d9b754d6e28fe4fa2d520718e295087a1f08  $patch" | shasum -a 256 -c -
+          git -C device apply --check "$patch"
+          git -C device apply "$patch"
+          mempatch="$GITHUB_WORKSPACE/backport/patches/Fuxi224-memory.patch"
+          echo "5ccdcb6cff8964c36c4ee796319d280573c000db1ed089ae55d98c3b3fc36dfc  $mempatch" | shasum -a 256 -c -
+          git -C device apply --check "$mempatch"
+          git -C device apply "$mempatch"
+          echo "e386905e7c1262345bdad754c63c752ee3755d66a069eb70a71cdb79d4f2241c  device/package/AdspProbe.cpp" | shasum -a 256 -c -
+          git -C device apply - <<'SMOOTH'
+          --- a/package/CpuFreqProbe.cpp
+          +++ b/package/CpuFreqProbe.cpp
+          @@ -1393,6 +1393,17 @@
+                               if (want < prevWant || (want < cur[d] && curKHz > antiCap)) thermalUrgent = true;
+                           }
+                       }
+          +            // Apply after all floor requests. Never raise an existing thermal cap.
+          +            if (capSnap && !gThermalLegacy) {
+          +                const uint32_t pct = fuxi_sustained_pct(d, capSnap->cpu_mc[d], pHotMc);
+          +                if (pct < 100u) {
+          +                    const uint32_t limit = (uint32_t)((uint64_t)l.khz[nonTurboMax] * pct / 100u);
+          +                    const unsigned floor = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
+          +                    if (want > nonTurboMax) want = nonTurboMax;
+          +                    while (want > floor && l.khz[want] > limit) --want;
+          +                    if (curKHz > limit) thermalUrgent = true;
+          +                }
+          +            }
+                       if (want > cur[d]) {
+                           cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+                       } else if (want < cur[d]) {
+          @@ -1721,8 +1732,8 @@
+           }
+           
+           extern "C" void sheng_cpufreq_probe(void) {
+          -    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 595, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+          -    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+          +    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 595, boostMs = 200, frameMs = 180, framePct = 60, primeFramePct = 85, hidBoost = 1;
+          +    unsigned boostEn = 0, boostMaxC = 68, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+               PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
+               PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
+               PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
+          --- a/package/ThermalPolicy.h
+          +++ b/package/ThermalPolicy.h
+          @@ -170,6 +170,19 @@
+           
+               if (mem_thermal_active && pct > 85u) pct = 85u;
+               return pct;
+          +}
+          +
+          +/* Keep short UI bursts, then cap sustained load before the emergency trips.
+          + * Gold and Prime share a rail. Use the hotter reading for both clusters. */
+          +static inline uint32_t fuxi_sustained_pct(unsigned domain, int32_t mc, int32_t p_hot_mc)
+          +{
+          +    if (domain && p_hot_mc != THERMAL_NONE && (mc == THERMAL_NONE || p_hot_mc > mc))
+          +        mc = p_hot_mc;
+          +    const int32_t start = domain ? 74000 : 78000;
+          +    if (mc == THERMAL_NONE || mc <= start) return 100u;
+          +    const uint32_t drop = domain ? 36u : 24u;
+          +    if (mc >= start + 18000) return 100u - drop;
+          +    return 100u - (uint32_t)(mc - start) * drop / 18000u;
+           }
+           
+           static inline uint32_t sheng_thermal_domain_cap_khz(
+          --- a/package/LegacyDisplayProbe.cpp
+          +++ b/package/LegacyDisplayProbe.cpp
+          @@ -420,9 +420,21 @@
+           struct SwapEvent { uint64_t submitted, offered, done; uint32_t number; };
+           static SwapEvent swapEvents[64];
+           static uint32_t swapEventCount;
+          +// Direct scanout offers only. Track idle gaps separately from animation cadence.
+          +static uint64_t lastOfferUs;
+          +static uint32_t offerBins[5];
+          +static void recordOffer(uint64_t now) {
+          +    uint64_t prev = __atomic_load_n(&lastOfferUs, __ATOMIC_RELAXED);
+          +    if (now <= prev || !__atomic_compare_exchange_n(&lastOfferUs, &prev, now, false,
+          +                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED) || !prev) return;
+          +    const uint64_t gap = now - prev;
+          +    unsigned bin = gap < 6000 ? 0 : gap < 12500 ? 1 : gap < 21000 ? 2 : gap < 50000 ? 3 : 4;
+          +    __atomic_fetch_add(&offerBins[bin], 1u, __ATOMIC_RELAXED);
+          +}
+           
+           void native_legacy_swap_stage(unsigned stage) {
+               const uint64_t now = probeNowUs();
+          +    if (stage == 1) recordOffer(now);
+               uint32_t total = swapEventCount;
+               if (stage == 0) {
+                   SwapEvent &e = swapEvents[total % 64];
+          @@ -751,6 +763,10 @@
+                          (int)native_wifi_mhi[0], native_wifi_mhi[1], native_wifi_mhi[3], native_wifi_mhi[4], native_wifi_mhi[5],
+                          native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
+                   const volatile uint32_t *d = native_legacy_direct;
+          +        uint32_t bins[5];
+          +        for (unsigned i=0; i<5; ++i) bins[i] = __atomic_exchange_n(&offerBins[i], 0u, __ATOMIC_RELAXED);
+          +        printf("[fuxi-cadence t=%us] hz=%u offers=%u/%u/%u/%u/%u\n",
+          +               sec, vsyncHz, bins[0], bins[1], bins[2], bins[3], bins[4]);
+                   printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u boot=%u ubwc=%u/%u layers=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d+%d/%d) | bl=%d(pwr=%u dbv=%d tx=%d/%d rc=%d mdp=%dus st0=%x)\n",
+                          sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
+                          native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
+          --- a/package/tests/thermal_policy_host.c
+          +++ b/package/tests/thermal_policy_host.c
+          @@ -11,6 +11,19 @@
+           
+           static void test_cpu_thermal_caps(void)
+           {
+          +    assert(fuxi_sustained_pct(1, THERMAL_NONE, THERMAL_NONE) == 100u);
+          +    assert(fuxi_sustained_pct(1, 74000, 73000) == 100u);
+          +    assert(fuxi_sustained_pct(1, 78000, 92000) == 64u);
+          +    assert(fuxi_sustained_pct(2, 95100, 96700) == 64u);
+          +    assert(fuxi_sustained_pct(0, 96000, 99000) == 76u);
+          +    for (unsigned d = 0; d < 3; ++d) {
+          +        uint32_t prev = 100;
+          +        for (int32_t t = 40000; t <= 115000; t += 100) {
+          +            uint32_t cap = fuxi_sustained_pct(d,t,t);
+          +            assert(cap <= prev && cap >= (d ? 64u : 76u));
+          +            prev = cap;
+          +        }
+          +    }
+               /* SM8550 non-turbo max kHz: d0=2016000, d1=2803200, d2=2956800, e_floor=768000 (MiCode / UniXNU-sheng). */
+               assert(FUXI_THERM_BOOST_MAX_MC == 95000);
+               assert(sheng_thermal_domain_cap_pct(0, 80000, 94999, 0, 0, 1, 0) == 100u);
+          SMOOTH
+          echo "90bf490ddb96c577f3ad69de12919fa81242e3008a74e55d25db5c74ca026426  device/package/CpuFreqProbe.cpp" | shasum -a 256 -c -
+          echo "d8cf8f9b9741d0a04fc53a4ede090b2fe262e445acb33833529e3f6d024f9230  device/package/ThermalPolicy.h" | shasum -a 256 -c -
+          echo "a10fc35230f0df8621dd75888a7644edc8ead59c3f507515e17e51c1317f0f35  device/package/LegacyDisplayProbe.cpp" | shasum -a 256 -c -
+          echo "af14f8a7a5250b90c5bdbd4c1765d07820ff9a20fac4fe67413baf9e23462e12  device/package/tests/thermal_policy_host.c" | shasum -a 256 -c -
+          cam=device/drivers/FuxiCamera
+          test "$(git -C "$cam" rev-parse HEAD)" = b7038c94ac47998c94a9307728394bec5a5ba636
+          test "$(git -C camera-donor rev-parse HEAD)" = 10219caa6c2d1bec06a52a5189052b13ed7ac4de
+          for part in include kernel src tests tools; do
+            cp -R "camera-donor/$part/." "$cam/$part/"
+            diff -qr "camera-donor/$part" "$cam/$part"
+          done
+          git -C "$cam" apply - <<'CAMERA_STATS'
+          --- a/src/QcomCamPipeline.c
+          +++ b/src/QcomCamPipeline.c
+          @@ -14,6 +14,9 @@
+            *   - ZERO CPU pixel computation!
+            */
+           #include "QcomCamPipeline.h"
+          +
+          +/* Boot totals, independent of stream lifetime. No image data. */
+          +volatile uint32_t native_cam_run_totals[9];
+           #include "QcomCamGoldenReplay.h"
+           #include "QcomCamIpeIqTables.h"
+           #include <string.h>
+          @@ -151,6 +154,7 @@
+               }
+           
+               __atomic_add_fetch(&hw->ipe_frames, 1U, __ATOMIC_RELAXED);
+          +    __atomic_add_fetch(&native_cam_run_totals[err == QCOM_CAM_HFI_ERR_NONE ? 5 : 6], 1U, __ATOMIC_RELAXED);
+               __atomic_add_fetch(&p->dbg_ipe_done_cnt, 1U, __ATOMIC_RELAXED);
+               __atomic_store_n(&p->dbg_ipe_done_err, err, __ATOMIC_RELAXED);
+               /* Claim slot exclusively (1 -> 2), copy payload BEFORE releasing slot (2 -> 0) so worker cannot stomp it! */
+          @@ -165,6 +169,7 @@
+                   if (!is_scratch) {
+                       if (err == QCOM_CAM_HFI_ERR_NONE) {
+                           __atomic_add_fetch(&hw->zero_copy_done, 1U, __ATOMIC_RELAXED);
+          +                __atomic_add_fetch(&native_cam_run_totals[7], 1U, __ATOMIC_RELAXED);
+                       }
+                       (void)pipeline_done_push(p, stream_idx, &tgt,
+                                                (err == QCOM_CAM_HFI_ERR_NONE) ? 0 : -5);
+          @@ -3631,6 +3636,7 @@
+                           __atomic_store_n(&hw->ife_rearm_needed, 1U, __ATOMIC_RELEASE);
+                       }
+                       hw->ife_frames++;
+          +            __atomic_add_fetch(&native_cam_run_totals[4], 1U, __ATOMIC_RELAXED);
+                       s->hw_frames++;
+                       ev_bits |= QCOM_CAM_HWEVT_IFE_VIDEO;
+                   }
+          @@ -3639,6 +3645,7 @@
+                   __atomic_add_fetch(&p->ife_disp_cnt, 1U, __ATOMIC_RELAXED);
+                   if (hw->exec_path != QCOM_CAM_HW_PATH_A_IFE_IPE) {
+                       hw->ife_frames++;
+          +            __atomic_add_fetch(&native_cam_run_totals[4], 1U, __ATOMIC_RELAXED);
+                       s->hw_frames++;
+                       ev_bits |= QCOM_CAM_HWEVT_IFE_DISP;
+                   }
+          @@ -3752,6 +3759,7 @@
+           
+                   if (is_lite && (ev.buf_done_rdi_mask & 1U) != 0U) {
+                       hw->ife_frames++;
+          +            __atomic_add_fetch(&native_cam_run_totals[4], 1U, __ATOMIC_RELAXED);
+                       s->hw_frames++;
+                       __atomic_or_fetch(&hw->pending_events, QCOM_CAM_HWEVT_STILL_REQ, __ATOMIC_RELEASE);
+                       if (out_stream_mask) *out_stream_mask |= (1U << i);
+          @@ -3975,6 +3983,7 @@
+               if ((ev & QCOM_CAM_HWEVT_IFE_DISP) != 0U && hw->exec_path == QCOM_CAM_HW_PATH_B_IFE_DIR) {
+                   if (!hw->active_ife_is_scratch) {
+                       __atomic_add_fetch(&hw->zero_copy_done, 1U, __ATOMIC_RELAXED);
+          +            __atomic_add_fetch(&native_cam_run_totals[8], 1U, __ATOMIC_RELAXED);
+                       (void)pipeline_done_push(p, idx, &hw->active_ife_target, 0);
+                   }
+                   if (hw->ife_next_armed) {
+          --- a/kernel/QcomCameraDarwin.cpp
+          +++ b/kernel/QcomCameraDarwin.cpp
+          @@ -28,7 +28,7 @@
+           #endif
+           
+           #include "QcomCameraDarwin.h"
+          -#include "QcomCamM14Replay.h"
+          +/* No M14 diagnostic replay tables in this build. */
+           
+           extern "C" {
+           bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));
+          @@ -65,6 +65,7 @@
+           
+           volatile int32_t native_camera_stats[16];
+           volatile int32_t native_camera_hw_stats[12];
+          +extern volatile uint32_t native_cam_run_totals[9];
+           }
+           
+           namespace {
+          @@ -1697,6 +1698,7 @@
+               if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS || !target) return -1;
+               IOLockLock(gCam.streamLock[idx]);
+               const int rc = qcom_cam_pipeline_queue_zc_target(&gCam.pipe, idx, target);
+          +    __atomic_add_fetch(&native_cam_run_totals[rc == 0 ? 2 : 3], 1U, __ATOMIC_RELAXED);
+               IOLockUnlock(gCam.streamLock[idx]);
+               return rc;
+           }
+          @@ -1891,8 +1893,9 @@
+           {
+               if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS) return -1;
+               const int mrc = qcom_camera_set_mode(idx, mode);
+          -    if (mrc != 0) return mrc;
+          -    return qcom_camera_start(idx);
+          +    const int rc = mrc != 0 ? mrc : qcom_camera_start(idx);
+          +    __atomic_add_fetch(&native_cam_run_totals[rc == 0 ? 0 : 1], 1U, __ATOMIC_RELAXED);
+          +    return rc;
+           }
+           
+           extern "C" void qcom_camera_stop(uint32_t idx)
+          @@ -2689,6 +2692,13 @@
+               return 0;
+           }
+           
+          +/* Only passive boot counters are needed for preview testing. */
+          +extern "C" int qcom_camera_dbg_cmd(const char *, char *out, uint32_t cap)
+          +{
+          +    if (out && cap) out[0] = 0;
+          +    return -1;
+          +}
+          +#if 0
+           /* TMP_CAMDBG: temporary live SSH MMIO/PERF/bisection helper (removed after bring-up) */
+           namespace {
+           
+          @@ -3817,3 +3827,4 @@
+               snprintf(out, cap, "usage: r|w|cfg|cfg2|perf|mem|latch|rup|sweep|ipe|q2|ipecfg|ipefp|ipebuf|iperetry|fwcdm|fwscan|fwreg|m14replay|icpinfo|icpclear|icpw|icph|icpzero|icpr|icptpw|icptph|icptpz|icptpr|icpgo\n");
+               return 0;
+           }
+          +#endif
+          --- a/tests/cam_darwin_host.cpp
+          +++ b/tests/cam_darwin_host.cpp
+          @@ -273,6 +273,7 @@
+               free(p);
+           }
+           
+          +extern "C" volatile uint32_t native_cam_run_totals[9];
+           int main()
+           {
+               testPipelineP0UnitGuards();
+          @@ -401,6 +402,9 @@
+           
+               qcom_camera_get_hw_telemetry(&hw);
+               assert(hw.ife_frames >= 5U && hw.ipe_frames >= 5U && hw.zero_copy_done >= 5U);
+          +    const auto total = [](unsigned i) { return __atomic_load_n(&native_cam_run_totals[i], __ATOMIC_RELAXED); };
+          +    assert(total(0) >= 1U && total(2) >= 5U && total(4) >= 5U && total(5) >= 5U && total(7) >= 5U);
+          +    const uint32_t pathACompleted = total(7);
+               assert(hw.eis_samples >= 20U); /* 400 Hz gyro samples fused into ICA411! */
+               assert(hw.afd_hz == 50U);      /* HW RS16 AFD locked 50 Hz! */
+               assert(gMockGyroReadCalls >= 5U);
+          @@ -573,6 +577,7 @@
+               assert(verifyAllBytesEqual(surfCanary, surfBytes, 0xA5));
+               qcom_camera_stop_stream(0U);
+           
+          +    assert(total(0) >= 2U && total(7) >= pathACompleted && total(8) > 0U);
+               /* 7. 4-Camera Concurrency (Wide + Front + Ultra + Tele -> IFE0 + IFE1 + IFE2 + IFE_LITE!) */
+               assert(qcom_camera_start_stream(0U, QCOM_CAM_MODE_STILL_4_3_30) == 0);
+               assert(qcom_camera_start_stream(1U, QCOM_CAM_MODE_VIDEO_16_9_30) == 0);
+          CAMERA_STATS
+          git -C device apply - <<'CAMERA_DISPLAY'
+          --- a/package/LegacyDisplayProbe.cpp
+          +++ b/package/LegacyDisplayProbe.cpp
+          @@ -142,6 +142,7 @@
+           extern "C" char native_video_fw_error[6][200] __attribute__((weak_import));
+           extern "C" volatile int32_t native_camera_stats[16] __attribute__((weak_import));
+           extern "C" volatile int32_t native_camera_hw_stats[12] __attribute__((weak_import));
+          +extern "C" volatile uint32_t native_cam_run_totals[9] __attribute__((weak_import));
+           extern "C" volatile int32_t native_cam_pil_stats[8] __attribute__((weak_import));
+           extern "C" volatile int32_t native_h16_stats[16] __attribute__((weak_import));
+           struct FuxiH16DiagEntryMirror {
+          @@ -988,6 +989,13 @@
+                                  &native_audio_service ? (int)native_audio_service[1] : 0,
+                                  &native_mic_stats ? (int)native_mic_stats[0] : -1,
+                                  &native_mic_capture ? (int)native_mic_capture[3] : 0);
+          +            }
+          +            if (&native_cam_run_totals) {
+          +                unsigned run[9];
+          +                for (unsigned i = 0; i < 9; ++i)
+          +                    run[i] = __atomic_load_n(&native_cam_run_totals[i], __ATOMIC_RELAXED);
+          +                printf("[fuxi-cam-total t=%us] start=%u/%u queue=%u/%u ife=%u ipe=%u/%u zc=%u/%u\n",
+          +                       sec, run[0], run[1], run[2], run[3], run[4], run[5], run[6], run[7], run[8]);
+                       }
+                       if (&native_camera_stats || &native_uvc_stats || &native_flash_stats) {
+                           printf("[fuxi-cam t=%us] cam=%d(%d/%d/%d/%d) id=%#x/%#x perr=%d/%d rpmh=%#x fr=%d/%d | uvc=%u p=%u d=%u ep=%u c=%u pr=%u/%u f=%u | flash=%d ppid=%#x apid=%d lvl=%d ma=%d st=%#x\n",
+          CAMERA_DISPLAY
+          echo "33bfeef2fe31a0f509879b68100ddee05b80c05ed758ae0e228e6d5424180ae8  $cam/src/QcomCamPipeline.c" | shasum -a 256 -c -
+          echo "f03052ae3dc255f6194a94a1dd38ae4ac93533857d8179b69725742ef48c6b05  $cam/kernel/QcomCameraDarwin.cpp" | shasum -a 256 -c -
+          echo "5eb14adc25666735f345a9d3a2221356b8fe0ae27f5ecb035b79d7071436820d  $cam/tests/cam_darwin_host.cpp" | shasum -a 256 -c -
+          echo "d682f5f251d8d127ecabbd713000a48f7a99c57b01a8b840f4d897736996211b  device/package/LegacyDisplayProbe.cpp" | shasum -a 256 -c -
+          clang -O1 -std=c11 -I"$cam/include" -fsanitize=address,undefined -fno-sanitize-recover=all "$cam/tests/h16_camin_abi_host.c" "$cam"/src/*.c -o "$RUNNER_TEMP/h16"
+          "$RUNNER_TEMP/h16"
+          test "$(tail -n 1 device/patches/xnu/series)" = fuxi-bounded-upl.patch
+          cat > device/patches/xnu/fuxi-bind224.patch <<'BINDFS'
+          --- a/bsd/miscfs/bindfs/bind_vnops.c
+          +++ b/bsd/miscfs/bindfs/bind_vnops.c
+          @@ -76,6 +76,9 @@
+           #include <sys/vnode_internal.h>
+           #include <sys/xattr.h>
+           #include <sys/ubc.h>
+          +#if DEVELOPMENT || DEBUG
+          +#include <vm/vm_pageout.h>
+          +#endif
+           #include <sys/types.h>
+           #include <sys/dirent.h>
+           
+          @@ -506,6 +509,73 @@
+           	return error;
+           }
+           
+          +#if DEVELOPMENT || DEBUG
+          +/* Fuxi: the whole UPL could not fit in the kernel map. Page-in owns a
+          + * single ordinary UPL. Map only the page we are filling and let the
+          + * original caller perform the single commit/abort decision. */
+          +static int
+          +fuxi_bind_read_pages(struct vnop_pagein_args *ap, vnode_t lvp, uio_t auio,
+          +    user_ssize_t *remaining)
+          +{
+          +	upl_t upl = ap->a_pl;
+          +	const size_t page = PAGE_SIZE;
+          +	const size_t start = ap->a_pl_offset;
+          +	const size_t len = ap->a_size;
+          +	off_t end;
+          +	if (!len || (start | len) & PAGE_MASK || ap->a_f_offset < 0 ||
+          +	    __builtin_add_overflow(ap->a_f_offset, len, &end) ||
+          +	    upl_get_internal_vectorupl(upl) != NULL ||
+          +	    start > upl_get_size(upl) || len > upl_get_size(upl) - start) {
+          +		return EIO;
+          +	}
+          +	off_t size = ubc_getsize(lvp);
+          +	if (size != ubc_getsize(ap->a_vp)) {
+          +		(void)ubc_setsize(ap->a_vp, size);
+          +	}
+          +	*remaining = (user_ssize_t)len;
+          +	int error = 0;
+          +	for (size_t pos = 0; pos < len; pos += page) {
+          +		vm_offset_t addr = 0;
+          +		kern_return_t kr = ubc_upl_map_range(upl, start + pos, page, VM_PROT_DEFAULT, &addr);
+          +		if (kr != KERN_SUCCESS) {
+          +			error = EIO;
+          +			break;
+          +		}
+          +		/* The range address already includes the UPL offset. */
+          +		user_ssize_t left = (user_ssize_t)page;
+          +		if (*remaining == (user_ssize_t)(len - pos)) {
+          +			uio_reset(auio, ap->a_f_offset + (off_t)pos, UIO_SYSSPACE, UIO_READ);
+          +			error = uio_addiov(auio, (user_addr_t)addr, page);
+          +			if (!error) {
+          +				error = VNOP_READ(lvp, auio, (ap->a_flags & UPL_IOSYNC) ? IO_SYNC : 0, ap->a_context);
+          +				left = uio_resid(auio);
+          +				if (left < 0 || left > (user_ssize_t)page) {
+          +					error = EIO;
+          +				}
+          +			}
+          +		}
+          +		if (!error) {
+          +			*remaining -= (user_ssize_t)page - left;
+          +			if (left) {
+          +				bzero((void *)(addr + page - (size_t)left), (size_t)left);
+          +			}
+          +		}
+          +		kr = ubc_upl_unmap_range(upl, start + pos, page);
+          +		if (kr != KERN_SUCCESS) {
+          +			panic("bindfs_pagein: range unmap failed (%d)", kr);
+          +		}
+          +		if (error) {
+          +			break;
+          +		}
+          +	}
+          +	static unsigned int reports;
+          +	if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 4u) {
+          +		printf("[fuxi-bind224] bytes=%lu err=%d\n", (unsigned long)len, error);
+          +	}
+          +	return error;
+          +}
+          +#endif
+          +
+           /* relies on v1 paging */
+           static int
+           bindfs_pagein(struct vnop_pagein_args * ap)
+          @@ -541,6 +611,13 @@
+           		}
+           
+           		kret = ubc_upl_map(upl, &ioaddr);
+          +#if DEVELOPMENT || DEBUG
+          +		if (kret == KERN_NO_SPACE) {
+          +			error = fuxi_bind_read_pages(ap, lvp, auio, &bytes_remaining);
+          +			uio_free(auio);
+          +			goto exit_no_unmap;
+          +		}
+          +#endif
+           		if (KERN_SUCCESS != kret) {
+           			panic("bindfs_pagein: ubc_upl_map() failed with (%d)", kret);
+           		}
+          BINDFS
+          echo "d0c906ffa7b2eca7949dcac437817c86080f098e5355cca3c0a21b83198b7db9  device/patches/xnu/fuxi-bind224.patch" | shasum -a 256 -c -
+          echo fuxi-bind224.patch >> device/patches/xnu/series
+          cd device/package
+          for t in thermallevel thermal_policy fuxi_hid_thermal fuxi_adc5 battery_snapshot; do
+            objects=()
+            if [ "$t" = battery_snapshot ]; then objects+=(ShengBattmgr.c); fi
+            clang -O1 -std=c11 -I. -fsanitize=address,undefined -fno-sanitize-recover=all "tests/${t}_host.c" "${objects[@]}" -o "$RUNNER_TEMP/$t"
+            "$RUNNER_TEMP/$t"
+          done
+      - name: Apply experimental 24 GiB and 512 GB configuration to build directories
+        shell: python3 {0}
+        run: |
+          """Apply only to clean checkouts at the pinned revisions. No device access."""
+          from pathlib import Path
+          import re, tomllib
+
+          def edit(path, *changes):
+              p=Path(path)
+              s=p.read_text(encoding='utf-8')
+              for old,new in changes:
+                  if s.count(old)!=1:
+                      raise ValueError((p,old))
+                  s=s.replace(old,new)
+              p.write_text(s,encoding='utf-8',newline='\n')
+
+          edit('device/board.toml',('12+256GB','24+512GB experimental'),
+               ('first_lba = 3110976','first_lba = 65610496'),
+               ('last_lba = 62165000','last_lba = 124330751'),
+               ('LUN 0 userdata partition','LUN 0 unixnu partition'),
+               ('FUXI_RAM_GB = "12"','FUXI_RAM_GB = "24"'))
+          edit('device/scripts/pre-push-check.py',('3110976, 62165000, 4096','65610496, 124330751, 4096'),
+               ('Unexpected 12+256GB','Unexpected 24+512GB'))
+          sh=Path('device/scripts/package.sh')
+          s=sh.read_text()
+          s=s[:s.index('case "$RAM_RAW" in')] + '''case "$RAM_RAW" in
+            24|24gb|24GB) RAM_LABEL="24gb"; RAM_TARGETS=(24) ;;
+            *) echo "This experimental checkout requires --ram 24gb" >&2; exit 2 ;;
+          esac
+          ''' + s[s.index('PRIMARY_RAM_GB='):]
+          s=s.replace('12gb|8gb|all','24gb').replace('12gb','24gb').replace('24gb, 8gb, or all','24gb')
+          sh.write_text(s,newline='\n')
+          dts=Path('device/dts/fuxi.dts')
+          s=dts.read_text()
+          s=s[:s.index('// Xiaomi 13,')] + '''// Xiaomi 13, 24 GiB modification. Keep the original XNU window.
+          ''' + s[s.index('/ {'):]
+          s=s[:s.index('    // Single contiguous')] + '''    // Android System RAM 0x8c0000000..0xdffffefff includes this 8 GiB window.
+                  ''' + s[s.index('reg = <0x8 0xc0004000'):]
+          dts.write_text(s,newline='\n')
+          port=Path('device/porting.toml')
+          areas=port.read_text().split('[[area]]')
+          for i,section in enumerate(areas):
+              if re.search(r'^id = "(configuration|firmware|memory|storage|packaging)"',section,re.M):
+                  section=re.sub(r'^next_action = .*$', 'next_action = ["Experimental 24+512 GB variant. Check the memory map, boot and UFS layout before considering any installation."]',section,flags=re.M)
+                  areas[i]=section.replace('limits = [','limits = ["Experimental 8 GiB XNU window. Requires separate unixnu 65610496..124330751. Stock 32-entry GPT is full. No device boot verified.", ')
+          port.write_text('[[area]]'.join(areas),newline='\n')
+          for p in ('device/porting.toml','device/board.toml'):
+              tomllib.loads(Path(p).read_text())
+
+          base=Path('uefi-fuxi/Platforms/Xiaomi/fuxiPkg')
+          mm=base/'Library/MemoryMapLib'
+          edit(base/'fuxi.dsc',('!if $(FUXI_RAM_GB) == 16','''!if $(FUXI_RAM_GB) == 24
+            *_*_AARCH64_CC_FLAGS = -DFUXI_24GB_MEMORY_MAP=1
+          !elseif $(FUXI_RAM_GB) == 16'''),('8, 12, or 16','8, 12, 16, or 24'))
+          edit(mm/'MemoryMapLib.c',
+               ('defined(FUXI_16GB_MEMORY_MAP)) > 1','defined(FUXI_16GB_MEMORY_MAP) + defined(FUXI_24GB_MEMORY_MAP)) > 1'),
+               ('#error "Select at most one of FUXI_8GB_MEMORY_MAP, FUXI_12GB_MEMORY_MAP, or FUXI_16GB_MEMORY_MAP"','#error "Select at most one FUXI memory map"'),
+               ('#if defined(FUXI_16GB_MEMORY_MAP)','''#if defined(FUXI_24GB_MEMORY_MAP)
+          // Conservative fallback: omit the small disjoint low segment. Keep only
+          // the original XNU handoff capacity in the measured 21 GiB upper bank.
+          #define FUXI_BANK1_LOW_SIZE   0x35B00000ULL
+          #define FUXI_BANK1_HIGH_SIZE  0x200200000ULL
+          #elif defined(FUXI_16GB_MEMORY_MAP)'''),
+               ('if (HighMaxEnd > 0xB00000000ULL) {','''if (HighMaxEnd == 0xE00000000ULL) {
+              Bank1LowEnd = 0x8B5B00000ULL; // 24 GiB, exclude gap and second low segment
+            } else if (HighMaxEnd > 0xB00000000ULL) {'''))
+          edit(mm/'Test/test_memory_map.py',
+               ("    skus = [","""    skus = [
+                  (24, '-DFUXI_24GB_MEMORY_MAP=1', 0x35B00000, 0x8B5B00000, 0x540000000, 0xE00000000, 0xDFA000000),"""),
+               ('            res_nodes = [','''            if ram_gb == 24:
+                          mem_ranges[-1:] = [(0x8C0000000,0x140000000), (0xA00000000,0x400000000), (0x8B5D00000,0x1E00000)]
+                          assert any(d.Address == 0x880000000 and d.Length == low_sz for d in static_descs)
+                          assert any(d.Address == 0x8C0000000 and d.Length == 0x200200000 for d in static_descs)
+                      res_nodes = ['''),
+               ('            validate_no_overlaps(dyn_descs)','''            validate_no_overlaps(dyn_descs)
+                      if ram_gb == 24:
+                          assert not any(d.MemoryType == CONV and d.Address < 0x8C0000000 and d.Address+d.Length > low_end for d in dyn_descs)'''),
+               ("'-fsanitize=undefined', '-fno-sanitize-recover=all'", "'-fsanitize=undefined', '-fsanitize-trap=undefined'"))
+
+      - name: Require the separate 224 GiB unixnu partition, with no Android fallback
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          import subprocess, tomllib
+          ufs=Path("device/drivers/ShengUfs")
+          assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=ufs,text=True).strip()=="d9cdb02ce0f9a601224612cbbc791dc71c101801"
+          geometry=tomllib.loads(Path("device/board.toml").read_text())["userdata"]
+          assert geometry == dict(first_lba=65610496,last_lba=124330751,lba_bytes=4096)
+          src=ufs/"RootLayout.h"
+          s=src.read_text()
+          old='static const char wanted[] = "userdata";'
+          marker='  gRootDiagnostic.first = layout->userdataFirst;'
+          assert s.count(old)==s.count(marker)==1
+          s=s.replace(old,'static const char wanted[] = "unixnu";')
+          s=s.replace(marker,'''  if (layout->userdataFirst != 65610496ULL || layout->userdataLast != 124330751ULL) {
+              *why = "unexpected unixnu bounds";
+              return false;
+            }
+          '''+marker)
+          src.write_text(s.replace("userdata partition","unixnu partition"))
+          gen=Path("UniXNU/scripts/unixnu/userdata.py")
+          s=gen.read_text()
+          assert s.count("fastboot flash userdata ")==1
+          gen.write_text(s.replace("fastboot flash userdata ","DO NOT FLASH: offline unixnu candidate "))
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Align board with pinned component interfaces
+        run: |
+          set -euo pipefail
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/patches/xnu/series b/patches/xnu/series
+          --- a/patches/xnu/series
+          +++ b/patches/xnu/series
+          @@ -21,8 +21,7 @@
+           fuxi-appsync-runtime.patch
+           fuxi-apple-auth-store-mount.patch
+           fuxi-apple-auth-store-inject.patch
+          -fuxi-csops-entitlements-teamid.patch
+          -fuxi-vm-apple-protect-decrypt-err.patch
+          +# Already listed byte-for-byte in the arm64e profile at UniXNU 1fdfbc5.
+           fuxi-vmm-present-proc-filter.patch
+           fuxi-virtual-timebase-24m.patch
+           fuxi-window-memory-excluded-ranges.patch
+          FUXIPATCH
+          git -C device apply - <<'FUXIPATCH'
+          diff --git a/package/HidInputProbe.cpp b/package/HidInputProbe.cpp
+          --- a/package/HidInputProbe.cpp
+          +++ b/package/HidInputProbe.cpp
+          @@ -32,4 +32,3 @@
+           extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind);
+           extern "C" IOService *qcom_qsh_als_hid_allocate(void);
+          -extern "C" IOService *qcom_qsh_compass_hid_allocate(uint32_t usage);
+           extern "C" void qcom_qsh_stamp_proximity_driver(IOService *proxDevice);
+          @@ -354,3 +353,4 @@
+                                   unsigned sensorIndex = 0;
+          -                        static const int kSensorKinds[] = {0, 1, 2, 4, 6};
+          +                        // QcomQshSensors 6fd6328 exposes compass as the kind 7 IOHIDDevice.
+          +                        static const int kSensorKinds[] = {0, 1, 2, 4, 6, 7};
+                                   unsigned sensorsUp = 0;
+          @@ -378,17 +378,3 @@
+                                   }
+          -                        unsigned compassUp = 0;
+          -                        static const uint32_t kCompassUsages[] = {8u, 4u};
+          -                        for (uint32_t cu : kCompassUsages) {
+          -                            IOService *cmp = qcom_qsh_compass_hid_allocate(cu);
+          -                            bool cmpOk = cmp && cmp->metaCast("IOHIDEventService") && cmp->init() &&
+          -                                         platform && cmp->attach(platform) && cmp->start(platform);
+          -                            if (cmpOk) {
+          -                                compassUp++;
+          -                                sensorsUp |= 1u << 7;
+          -                            } else if (cmp) {
+          -                                if (platform) cmp->detach(platform);
+          -                                OSSafeReleaseNULL(cmp);
+          -                            }
+          -                        }
+          -                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u compass=%u)\n", sensorsUp, alsOk ? 1u : 0u, compassUp);
+          +                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u)\n", sensorsUp, alsOk ? 1u : 0u);
+                                   IOSleep(1000);
+          FUXIPATCH
+          git -C device/drivers/FuxiFtsTouch apply - <<'FUXIPATCH'
+          diff --git a/FuxiTouchProbe.cpp b/FuxiTouchProbe.cpp
+          --- a/FuxiTouchProbe.cpp
+          +++ b/FuxiTouchProbe.cpp
+          @@ -28,3 +28,4 @@
+           extern "C" void fuxi_hid_send_wake_pulse(void);
+          +extern "C" { volatile uint32_t fuxi_ttw_enabled = 1u; }
+           extern "C" void fuxi_cpufreq_wake(void);
+           extern "C" void fuxi_gpu_dcvs_wake(void);
+          @@ -524,3 +525,4 @@
+                           publish(s, n, pts, false);
+          -            } else if (ttwAct == FUXI_TTW_WAKE) {
+          +            } else if (ttwAct == FUXI_TTW_WAKE &&
+          +                       __atomic_load_n(&fuxi_ttw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[fuxi-touch] tap-to-wake #%u at raw=(%d,%d)\n",
+          FUXIPATCH
+          git -C device/drivers/QcomQshSensors apply - <<'FUXIPATCH'
+          diff --git a/fuxi_sensors.c b/fuxi_sensors.c
+          --- a/fuxi_sensors.c
+          +++ b/fuxi_sensors.c
+          @@ -93,4 +93,6 @@
+           static const char kMagBiasDir[] = "/private/var/db";
+           static const char kMagBiasPath[] = "/private/var/db/fuxi-mag-bias.bin";
+          +
+          +volatile uint32_t fuxi_rtw_enabled = 1u;
+ 
+           static uint64_t
+          @@ -267,3 +269,4 @@
+                   } else if (s->kind == PaganiSensorAccel) {
+          -            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL))) {
+          +            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL)) &&
+          +                __atomic_load_n(&fuxi_rtw_enabled, __ATOMIC_ACQUIRE)) {
+                           printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
+          FUXIPATCH
+      - name: Use the runner LLVM utilities and Xcode SDK
+        run: |
+          set -euo pipefail
+          df -h .
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          prefix="$(brew --prefix llvm@20)"
+          test -x "$prefix/bin/llvm-objcopy"
+          bridge="$RUNNER_TEMP/llvm-tools"
+          mkdir -p "$bridge"
+          export REAL_BREW="$(command -v brew)"
+          for t in unifdef bison dtc mtools; do
+            if [ "$t" = unifdef ] && command -v unifdef; then continue; fi
+            brew list --versions "$t" >/dev/null || brew install "$t"
+          done
+          # Intel hosts already have lz4 and xz. Test the bottled utility
+          # before fetching firmware, without rebuilding CMake just for lz4.
+          if ! brew list --versions erofs-utils >/dev/null; then
+            brew list --versions lz4 xz
+            brew install --force-bottle --ignore-dependencies erofs-utils
+          fi
+          export PATH="$(brew --prefix erofs-utils)/bin:$(brew --prefix erofs-utils)/sbin:$PATH"
+          command -v mcopy
+          fsck.erofs -V
+          cat > "$bridge/brew" <<'SCRIPT'
+          #!/bin/bash
+          if [[ "$*" == "--prefix llvm" ]]; then echo "$LLVM_PREFIX"; exit 0; fi
+          exec "$REAL_BREW" "$@"
+          SCRIPT
+          chmod +x "$bridge/brew"
+          for t in llvm-objcopy llvm-ar llvm-nm llvm-ranlib; do ln -s "$prefix/bin/$t" "$bridge/$t"; done
+          echo "REAL_BREW=$REAL_BREW" >> "$GITHUB_ENV"
+          echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$bridge" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix erofs-utils)/sbin" >> "$GITHUB_PATH"
+          for t in ninja cmake clang dtc unifdef; do command -v "$t"; done
+          xcrun clang --version
+      - name: Prepare pinned public dependencies for the kernel only
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 scripts/download-fuxi-firmware.py --device "$PWD"
+          python3 scripts/extract-fuxi-firmware.py --device "$PWD" --delete-archive
+          echo 'c6e6297e05dd3e97d65fa230d9a19064a6a387fec9628246ef819ff480efa282  .cache/firmware/fuxi/a740_zap.mbn' | shasum -a 256 -c -
+          df -h .
+      - name: Check official age release
+        run: |
+          curl --fail --location --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz -o age.tar.gz
+          echo '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  age.tar.gz' | shasum -a 256 -c -
+          tar -xzf age.tar.gz age/age
+          ./age/age --version
+      - name: Configure fuxi from existing installation
+        working-directory: UniXNU
+        run: python3 unixnu defconfig fuxi_defconfig -D ../device --os "$OS_PROFILE"
+      - name: Bind the existing Data identifier
+        shell: python3 {0}
+        env:
+          PAIRED_VOLUME: ${{ secrets.FUXI224_DATA_UUID }}
+        run: |
+          import os,re,pathlib,uuid
+          value=os.environ.get('PAIRED_VOLUME','')
+          if not re.fullmatch('[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}',value) or not uuid.UUID(value).int:
+              raise SystemExit('Require a nonzero, uppercase paired Data UUID')
+          cfg=pathlib.Path(os.environ['WORK_DIR'])/'.config'
+          s,n=re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$', 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="'+value+'"', cfg.read_text(), flags=re.M)
+          if n!=1: raise SystemExit('Unexpected board configuration')
+          cfg.write_text(s)
+      - name: Build XNU with stock prelink checks and encrypt only the kernel
+        working-directory: UniXNU
+        env:
+          FUXI_RAM_GB: "24"
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: native
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$GITHUB_WORKSPACE/$WORK_DIR"
+          if ! python3 -u unixnu build kernel -D ../device --os "$OS_PROFILE" -j 3 > "$RUNNER_TEMP/power-build.log" 2>&1; then
+            python3 - "$out" "$RUNNER_TEMP/power-build.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          for path in [Path(sys.argv[2]), *sorted((Path(sys.argv[1])/'logs').glob('*.log'))]:
+              if not path.is_file(): continue
+              errors=[]
+              with path.open(errors='replace') as log:
+                  for line in log:
+                      if re.search(r'error:|undefined symbols|prelink.*failed|^ld: |exception:|No such file|error [12]$',line,re.I):
+                          errors.append(re.sub(r'[0-9A-Fa-f-]{16,}', '[redacted]',line.strip())[:220])
+              for line in errors[-4:]: print('build |',line)
+          PY
+            exit 1
+          fi
+          cmp ../device/drivers/ShengUfs/RootLayout.h "$out/tree/drivers/ShengUfs/RootLayout.h"
+          python3 - "$out/tree/build/fuxi-touch-hid/fuxi-camera/c" <<'CAMCHECK'
+          import hashlib,json,pathlib,sys
+          out=pathlib.Path(sys.argv[1])
+          report=json.loads((out/'report.json').read_text())
+          for name in ('FuxiAppleH16Abi', 'QcomCamPipeline', 'QcomCamIcpHfi', 'QcomCamIfe780', 'QcomCamSmmu'):
+              src=pathlib.Path('../device/drivers/FuxiCamera/src',name+'.c')
+              obj=out/(name+'.o')
+              hashes=[v for k,v in report['source'].items() if pathlib.Path(k).name==src.name]
+              if hashes!=[hashlib.sha256(src.read_bytes()).hexdigest()] or report['objects'][obj.name]!=hashlib.sha256(obj.read_bytes()).hexdigest():
+                  raise SystemExit('Camera source or object mismatch: '+name)
+          CAMCHECK
+          cd "$out"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          config=Path('.config').read_text()
+          uid=re.findall(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="([A-F0-9-]{36})"$',config,re.M)
+          if len(uid)!=1 or not int(uid[0].replace('-',''),16): raise SystemExit('Bad volume configuration')
+          kernel=Path('kernel/kernel.macho').read_bytes()
+          if b'[fuxi-cam-total ' not in kernel or b'[fuxi-bind224]' not in kernel or b'[fuxi-cadence ' not in kernel or uid[0].encode() not in kernel.upper() or b'[fuxi-snap-bat ' not in kernel: raise SystemExit('Kernel verification failed')
+          PY
+          shasum -a 256 kernel/kernel.macho kernel/kernel.json > SHA256SUMS
+          tar -cf - SHA256SUMS kernel/kernel.macho kernel/kernel.json | "$GITHUB_WORKSPACE/age/age" -r age1g30vvmdns69cfn9f7sm3qmaf2ld9lam7h26jyn7lewdshzzh0d0skeunvv -o "$GITHUB_WORKSPACE/fuxi-preview.tar.age"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fuxi-preview224-kernel-encrypted
+          path: fuxi-preview.tar.age
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
